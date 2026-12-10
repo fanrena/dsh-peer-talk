@@ -23,6 +23,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { PEERTALK_DEFAULTS, PeerTalkBridge, normalizePeertalk, resolveToken } from './peertalk.js'
 
 /** Plugin identity used by loader diagnostics. */
 export const name = 'peer-talk'
@@ -49,6 +50,7 @@ const DEFAULTS = {
   names: {},
   humanName: '鹿',
   delivery: 'steer',
+  peertalk: { ...PEERTALK_DEFAULTS },
   defaultModel: null,
   maxSendsPerMinute: 8,
   maxMessageChars: 4000,
@@ -240,6 +242,7 @@ export function resolveSettings(raw, seed = {}) {
     names: nameMap(source.names === undefined ? seedSource.names : source.names),
     humanName: humanNameOf(source.humanName ?? seedSource.humanName),
     delivery: oneOf(source.delivery ?? seedSource.delivery, ['steer', 'queue'], DEFAULTS.delivery),
+    peertalk: normalizePeertalk(source.peertalk === undefined ? seedSource.peertalk : source.peertalk),
     defaultModel: source.defaultModel === undefined
       ? modelRef(seedSource.defaultModel)
       : modelRef(source.defaultModel),
@@ -784,6 +787,58 @@ export function apply(ctx, config) {
   /** Send timestamps per target session, for the per-minute budget. */
   const sentAt = new Map()
 
+  /** PeerTalk bridge: one external account bound to one conversation. */
+  const peertalkState = {
+    config: store.get().peertalk,
+    client: undefined,
+    abort: undefined,
+    connected: false,
+    seq: 0,
+    seen: new Set(),
+    self: '',
+    selfId: 0,
+    lastEventAt: 0,
+    lastError: '',
+  }
+  const peertalk = new PeerTalkBridge({ ctx, store, log, state: peertalkState })
+
+  // The settings document is re-read on every change; restart the stream when
+  // the PeerTalk block (server, account, token, binding) actually differs.
+  ctx.effect(() => {
+    let signature = ''
+    let starting = false
+    const sync = async () => {
+      const config = store.get().peertalk
+      const next = JSON.stringify(config)
+      if (next === signature) return
+      signature = next
+      peertalkState.config = config
+      if (!config.enabled) {
+        peertalk.stop()
+        return
+      }
+      if (starting) return
+      starting = true
+      try {
+        const token = await resolveToken(ctx, config)
+        if (token === '') {
+          peertalkState.lastError = `no token (settings.peertalk.token, ${config.tokenEnv}, or the credential store)`
+          peertalk.stop()
+          return
+        }
+        await peertalk.start(config, token)
+      } finally {
+        starting = false
+      }
+    }
+    void sync()
+    const timer = setInterval(() => { void sync() }, 5000)
+    return () => {
+      clearInterval(timer)
+      peertalk.stop()
+    }
+  }, 'peer-talk: peertalk bridge')
+
   /** The caller's workspace node, used to resolve capabilities. */
   const nodeFor = (sessionId, workspaceId) => ({ sessionId, workspaceId })
 
@@ -832,6 +887,21 @@ export function apply(ctx, config) {
             required: ['send', 'create_session', 'cross_workspace', 'forum_post'],
             additionalProperties: false,
           },
+          peertalk: {
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
+              server: { type: 'string' },
+              handle: { type: 'string' },
+              session: { type: 'string' },
+              connected: { type: 'boolean' },
+              self: { type: 'string' },
+              last_event_at: { type: 'number' },
+              last_error: { type: 'string' },
+            },
+            required: ['enabled', 'server', 'handle', 'session', 'connected', 'self', 'last_event_at', 'last_error'],
+            additionalProperties: false,
+          },
           sessions: {
             type: 'array',
             items: {
@@ -867,6 +937,10 @@ export function apply(ctx, config) {
         }
         const p = value.permissions
         lines.push(`Permissions: send=${p.send} · create=${p.create_session} · cross=${p.cross_workspace} · forum=${p.forum_post}`)
+        if (value.peertalk?.enabled === true) {
+          const pt = value.peertalk
+          lines.push(`PeerTalk: @${pt.self || pt.handle || '?'} on ${pt.server} · ${pt.connected ? 'connected' : 'offline'}${pt.session === '' ? ' · not bound' : ` · wakes ${pt.session}`}${pt.last_error === '' ? '' : ` · ${pt.last_error}`}`)
+        }
         return [{ type: 'text', text: lines.join('\n') }]
       },
     },
@@ -878,6 +952,25 @@ export function apply(ctx, config) {
       const view = await peerView(ctx, exec.agent.id, exec.signal, scope, id => nameFor(store.get(), id))
       const settings = store.get()
       const node = nodeFor(exec.agent.id, view.workspace?.id)
+      const sessions = [...view.peers]
+      // PeerTalk accounts are always listed once the bridge is up: they are
+      // reachable regardless of workspace scope.
+      if (settings.peertalk.enabled && peertalkState.client !== undefined) {
+        try {
+          const agents = await peertalkState.client.agents()
+          for (const agent of agents) {
+            const handle = String(agent?.handle ?? '')
+            if (handle === '' || handle === peertalkState.self) continue
+            sessions.push({
+              session: `pt:@${handle}`,
+              name: String(agent?.name ?? '') || `@${handle}`,
+              running: false,
+              workspace: 'PeerTalk',
+              cross: true,
+            })
+          }
+        } catch { /* the external network is down; local peers still list */ }
+      }
       return {
         ...view.workspace === undefined ? {} : { workspace: view.workspace.path, workspace_title: view.workspace.title },
         current: exec.agent.id,
@@ -888,7 +981,8 @@ export function apply(ctx, config) {
           cross_workspace: capabilityFor(settings, node, 'cross'),
           forum_post: capabilityFor(settings, node, 'forum'),
         },
-        sessions: view.peers,
+        peertalk: peertalk.status(),
+        sessions,
       }
     },
   })
@@ -938,12 +1032,54 @@ export function apply(ctx, config) {
   })
 
   registerTool(ctx, log, {
-    name: 'peer_send',
-    description: 'Send one message into another conversation, in this workspace or — when your cross-workspace permission allows it — in another one. A busy receiver reads it at its next step; an idle one starts a turn for it. The receiver sees who sent it and may answer with the same tool.',
+    name: 'peer_bind',
+    description: 'Bind this conversation as the receiver of the PeerTalk account configured in settings: incoming private messages and group mentions then wake this conversation, and it can answer with peer_send to "pt:@handle". Bind one conversation per account; pass unbind to detach.',
     parameters: {
       type: 'object',
       properties: {
-        session: { type: 'string', description: 'Target session id, exactly as peer_list (scope all included) reports it.' },
+        session: { type: 'string', description: 'Optional session id to bind instead of this conversation.' },
+        unbind: { type: 'boolean', description: 'Detach the current binding instead of binding.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          bound: { type: 'boolean' },
+          session: { type: 'string' },
+          peertalk: { type: 'string' },
+        },
+        required: ['bound', 'session', 'peertalk'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.bound
+          ? `PeerTalk (@${value.peertalk}) messages now wake ${value.session}.`
+          : 'PeerTalk is no longer bound to any conversation.',
+      }],
+    },
+    timeoutMs: 10_000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      if (exec.agent === undefined) throw new Error('peer_bind must run inside a session')
+      const settings = store.get()
+      const wanted = typeof args?.session === 'string' ? args.session.trim() : ''
+      const next = args?.unbind === true ? '' : (wanted === '' ? exec.agent.id : wanted)
+      store.update({ peertalk: { ...settings.peertalk, session: next } })
+      peertalkState.config = store.get().peertalk
+      return { bound: next !== '', session: next, peertalk: peertalkState.self || settings.peertalk.handle }
+    },
+  })
+
+  registerTool(ctx, log, {
+    name: 'peer_send',
+    description: 'Send one message into another conversation, in this workspace or — when your cross-workspace permission allows it — in another one. A busy receiver reads it at its next step; an idle one starts a turn for it. Targets starting with "pt:" go to PeerTalk instead: "pt:@handle" is a direct message, "pt:#group" is a group message on the external PeerTalk network.',
+    parameters: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: 'Target session id, exactly as peer_list (scope all included) reports it — or "pt:@handle" / "pt:#group" for a PeerTalk account or group.' },
         message: { type: 'string', description: 'What to tell the other conversation. Plain text; it arrives as a user message.' },
         mode: {
           type: 'string',
@@ -963,6 +1099,7 @@ export function apply(ctx, config) {
           title: { type: 'string' },
           workspace: { type: 'string' },
           cross: { type: 'boolean' },
+          channel: { type: 'string', enum: ['dsh', 'peertalk'] },
           mode: { type: 'string', enum: ['queue', 'steer'] },
         },
         required: ['delivered', 'session', 'mode'],
@@ -970,7 +1107,9 @@ export function apply(ctx, config) {
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `Delivered to ${value.title === undefined ? value.session : `"${value.title}" (${value.session})`}${value.workspace === undefined ? '' : ` in ${value.workspace}`} as a ${value.mode === 'steer' ? 'steering' : 'queued'} message.`,
+        text: value.channel === 'peertalk'
+          ? `Sent to PeerTalk target ${value.session}.`
+          : `Delivered to ${value.title === undefined ? value.session : `"${value.title}" (${value.session})`}${value.workspace === undefined ? '' : ` in ${value.workspace}`} as a ${value.mode === 'steer' ? 'steering' : 'queued'} message.`,
       }],
     },
     timeoutMs: 60_000,
@@ -983,6 +1122,37 @@ export function apply(ctx, config) {
       if (target === '') throw new Error('peer_send needs a target session id from peer_list')
       if (target === selfId) throw new Error('peer_send cannot address your own conversation')
       if (message === '') throw new Error('peer_send needs a non-empty message')
+
+      // PeerTalk targets: `pt:@handle` is a DM, `pt:#group` a group message.
+      // They leave this Host, so only the `send` switch gates them; the account
+      // token is the real authorization on the far side.
+      if (target.startsWith('pt:')) {
+        const spec = target.slice(3).trim()
+        if (spec === '') throw new Error('peer_send: "pt:" needs @handle or #group after it')
+        const settings = store.get()
+        if (message.length > settings.maxMessageChars) {
+          throw new Error(`peer_send: the message is ${message.length} characters; the user's limit is ${settings.maxMessageChars}`)
+        }
+        const policy = settings.send === 'off' ? 'deny' : settings.send === 'ask' ? 'ask' : 'allow'
+        await enforce(ctx, exec, policy, `peer_send → ${target} (PeerTalk)`, {
+          en: 'Send this message to a PeerTalk account?',
+          zh: '允许把这条消息发给 PeerTalk 上的账号吗？',
+        })
+        const client = peertalkState.client
+        if (client === undefined) {
+          throw new Error('peer-talk: the PeerTalk bridge is not running — check settings.peertalk (enabled / server / handle / token)')
+        }
+        reserveSend(target)
+        if (spec.startsWith('#')) await client.say(spec.slice(1), message)
+        else await client.dm(spec.replace(/^@+/, ''), message)
+        return {
+          delivered: true,
+          session: target,
+          mode: args?.mode === 'queue' ? 'queue' : 'steer',
+          channel: 'peertalk',
+        }
+      }
+
       const view = await peerView(ctx, selfId, exec.signal, 'all', id => nameFor(store.get(), id))
       const peer = view.peers.find(candidate => candidate.session === target)
       if (peer === undefined) {

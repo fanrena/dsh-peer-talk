@@ -39,6 +39,16 @@ const BASE = {
   names: {},
   humanName: '鹿',
   delivery: 'steer',
+  peertalk: {
+    enabled: false,
+    server: 'http://127.0.0.1:7878',
+    handle: '',
+    token: '',
+    tokenEnv: 'PEERTALK_TOKEN',
+    session: '',
+    triggers: ['dm', 'mention'],
+    delivery: 'steer',
+  },
   defaultModel: null,
   maxSendsPerMinute: 8,
   maxMessageChars: 4000,
@@ -48,6 +58,11 @@ check('capability vocabulary', CAPABILITIES, ['create', 'cross', 'forum'])
 check('mode vocabulary', MODES, ['allow', 'ask', 'deny'])
 check('delivery: queue is kept', resolveSettings({ delivery: 'queue' }).delivery, 'queue')
 check('delivery: unknown falls back to steer', resolveSettings({ delivery: 'now' }).delivery, 'steer')
+check('peertalk: disabled by default', resolveSettings({}).peertalk.enabled, false)
+check('peertalk: handle is normalized', resolveSettings({ peertalk: { handle: '  @DSH ' } }).peertalk.handle, 'dsh')
+check('peertalk: bad server falls back', resolveSettings({ peertalk: { server: 'ftp://x' } }).peertalk.server, 'http://127.0.0.1:7878')
+check('peertalk: triggers are filtered', resolveSettings({ peertalk: { triggers: ['dm', 'bogus', 'group', 'dm'] } }).peertalk.triggers, ['dm', 'group'])
+check('peertalk: delivery sanitized', resolveSettings({ peertalk: { delivery: 'later' } }).peertalk.delivery, 'steer')
 check('defaults', resolveSettings({}), BASE)
 
 check('defaults are overridable', resolveSettings({ defaults: { create: 'deny' } }).defaults,

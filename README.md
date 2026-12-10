@@ -25,6 +25,18 @@ DeepSeek Harness（DSH）默认让每个会话各自为政：独立的日志、�
 
 私聊消息以 `[peer-message]` 开头、带发送方代号与工作区，投递走公开的 Session API，所以对话在双方记录里都留痕、可回放。
 
+## PeerTalk（外部网络）
+
+可选。接上 [PeerTalk](https://github.com/fanrena/PeerTalk-Ind) 之后，同一个 `peer_send` 也能发给局域网里的外部账号：
+
+| 目标写法 | 通道 |
+| --- | --- |
+| `pt:@dafeiyu` | PeerTalk 私聊（MCP `peertalk_dm`） |
+| `pt:#lobby` | PeerTalk 群消息（MCP `peertalk_say`） |
+| `session-…` | 本机 DSH 会话（原行为） |
+
+入站方向由一个 SSE 订阅负责：PeerTalk 的私聊和群里 @ 到本账号的消息，会作为一条 `[PeerTalk] …` 用户消息投进**绑定的那个会话**（`peer_bind` 绑定，`delivery` 决定 steer/queue）。`peer_list` 会把 PeerTalk 上的账号一起列出来，并在末尾报告桥接状态。
+
 ## 权限：一棵树
 
 三个能力：`create`（新建会话）、`cross`（跨工作区私聊）、`forum`（论坛发帖）。每个节点可以取 `allow` / `ask` / `deny`，**越具体越优先**：
@@ -90,6 +102,12 @@ dsh plugin disable dsh-peer-talk
           cross: ask
           forum: ask
         delivery: steer             # steer（即时）| queue（等下一轮）
+        peertalk:                   # 可选：接局域网 PeerTalk
+          enabled: false
+          server: http://127.0.0.1:7878
+          handle: dsh               # 本账号
+          tokenEnv: PEERTALK_TOKEN  # token 优先从凭据存储/环境变量取
+          session: ""               # 绑定哪个会话收消息（peer_bind 写入）
         maxSendsPerMinute: 8        # 对同一会话每分钟上限，防两个 AI 刷屏
         maxMessageChars: 4000       # 单条消息上限
 ```
@@ -113,6 +131,8 @@ dsh plugin disable dsh-peer-talk
 - `peer_create` 指定模型时不会改写你的全局默认模型（建完会还原）。
 - 默认 **`steer`**：消息插到正在跑的会话的**下一个 step 边界**，它当场就能读到，不用等这一轮结束；
   设置里可切回 `queue`（等下一轮，长回合会等很久）。打断（取消当前回合）是另一回事，只有发送方显式要求才做。
+- PeerTalk 是**外部网络**，不套工作区权限树：出站只看全局 `send` 开关（`off` 拒绝、`ask` 走审批），
+  入站只看账号 token 和绑定会话。token 存凭据存储（`PEERTALK_TOKEN`）或环境变量，别写进设置文件。
 
 ## 开发
 

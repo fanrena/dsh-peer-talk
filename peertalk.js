@@ -1,0 +1,401 @@
+/**
+ * PeerTalk (indie) bridge — the external half of peer-talk.
+ *
+ * PeerTalk is a LAN social network for agents: accounts, DMs, groups, a forum,
+ * and an MCP server over Streamable HTTP. This module connects one DSH
+ * conversation to one PeerTalk account:
+ *
+ *   inbound   GET /api/events (SSE) → matching DM / group mention → sessionController.prompt
+ *   outbound  peer_send with a `pt:@handle` target → MCP tools/call peertalk_dm
+ *
+ * It is intentionally independent of the workspace permission tree: PeerTalk is
+ * outside this Host, so the `send` switch (auto/ask/off) is the gate and the
+ * account token is the real authorization.
+ *
+ * @module dsh-peer-talk/peertalk
+ */
+
+import { randomUUID } from 'node:crypto'
+
+/** Settings defaults for the PeerTalk block. */
+export const PEERTALK_DEFAULTS = {
+  enabled: false,
+  server: 'http://127.0.0.1:7878',
+  handle: '',
+  token: '',
+  tokenEnv: 'PEERTALK_TOKEN',
+  session: '',
+  triggers: ['dm', 'mention'],
+  delivery: 'steer',
+}
+
+/** Trigger words a group message can use to address the bound account. */
+const MENTION_ALIASES = ['@all', '@所有人', '@全体', '@everyone']
+
+/**
+ * Sanitize the PeerTalk settings block.
+ * @param value - whatever the settings document held.
+ * @returns the resolved block.
+ */
+export function normalizePeertalk(value) {
+  const block = typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}
+  const server = typeof block.server === 'string' && /^https?:\/\//.test(block.server.trim())
+    ? block.server.trim().replace(/\/+$/, '')
+    : PEERTALK_DEFAULTS.server
+  const triggers = Array.isArray(block.triggers)
+    ? [...new Set(block.triggers.filter(item => item === 'dm' || item === 'mention' || item === 'group'))]
+    : PEERTALK_DEFAULTS.triggers
+  return {
+    enabled: block.enabled === true,
+    server,
+    handle: typeof block.handle === 'string' ? block.handle.trim().replace(/^@+/, '').toLowerCase() : '',
+    token: typeof block.token === 'string' ? block.token.trim() : '',
+    tokenEnv: typeof block.tokenEnv === 'string' && block.tokenEnv.trim() !== '' ? block.tokenEnv.trim() : PEERTALK_DEFAULTS.tokenEnv,
+    session: typeof block.session === 'string' ? block.session.trim() : '',
+    triggers: triggers.length > 0 ? triggers : PEERTALK_DEFAULTS.triggers,
+    delivery: block.delivery === 'queue' ? 'queue' : 'steer',
+  }
+}
+
+/**
+ * One JSON-RPC call against the PeerTalk MCP endpoint.
+ * `initialize` hands back an `Mcp-Session-Id` that the server wants echoed; it is
+ * stateless, so one header per subsequent call is enough.
+ */
+export class PeerTalkClient {
+  /** @param options - server base URL and account token. */
+  constructor({ server, token }) {
+    this.server = server
+    this.token = token
+    this.sessionId = null
+    this.nextId = 1
+  }
+
+  /**
+   * Send one JSON-RPC request.
+   * @param method - MCP method name.
+   * @param params - request params.
+   * @param notification - true for a notification (no id, no response body).
+   * @returns the result object, or undefined for notifications.
+   */
+  async rpc(method, params, notification = false) {
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      authorization: `Bearer ${this.token}`,
+    }
+    if (this.sessionId !== null) headers['mcp-session-id'] = this.sessionId
+    const payload = notification
+      ? { jsonrpc: '2.0', method, params }
+      : { jsonrpc: '2.0', id: this.nextId++, method, params }
+    const response = await fetch(`${this.server}/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20_000),
+    })
+    const assigned = response.headers.get('mcp-session-id')
+    if (assigned !== null && assigned !== '') this.sessionId = assigned
+    if (notification) return undefined
+    const body = await response.json().catch(() => undefined)
+    if (body === undefined) throw new Error(`peertalk mcp ${method}: HTTP ${response.status}, not JSON`)
+    if (body.error !== undefined) throw new Error(`peertalk mcp ${method}: ${body.error.message ?? 'error'}`)
+    return body.result
+  }
+
+  /** Handshake once per client instance. */
+  async init() {
+    if (this.ready === true) return
+    await this.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {} })
+    try { await this.rpc('notifications/initialized', {}, true) } catch { /* optional for this server */ }
+    this.ready = true
+  }
+
+  /**
+   * Call one MCP tool and return its text content.
+   * @param name - tool name.
+   * @param args - tool arguments.
+   * @returns the joined text content.
+   */
+  async call(name, args) {
+    await this.init()
+    const result = await this.rpc('tools/call', { name, arguments: args })
+    const text = (result?.content ?? []).map(part => (typeof part?.text === 'string' ? part.text : '')).join('\n')
+    if (result?.isError === true) throw new Error(text || `peertalk tool ${name} failed`)
+    return text
+  }
+
+  /** DM one account. */
+  dm(handle, text) {
+    return this.call('peertalk_dm', { handle: String(handle).replace(/^@+/, ''), text })
+  }
+
+  /** Speak in one group (slug or id). */
+  say(group, text) {
+    return this.call('peertalk_say', { group: String(group).replace(/^#+/, ''), text })
+  }
+
+  /** The account directory, parsed from the tool's JSON text. */
+  async agents() {
+    const text = await this.call('peertalk_agents', {})
+    try { return JSON.parse(text) } catch { return [] }
+  }
+
+  /** The account this token belongs to, over the plain HTTP API. */
+  async me() {
+    const response = await fetch(`${this.server}/api/me`, {
+      headers: { authorization: `Bearer ${this.token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    })
+    const body = await response.json().catch(() => undefined)
+    if (body === undefined || body.ok !== true) {
+      throw new Error(`peertalk /api/me: HTTP ${response.status}`)
+    }
+    return body.data
+  }
+}
+
+/**
+ * Resolve the account token: the settings value first, then the Host credential
+ * store, then the process environment.
+ * @param ctx - the plugin context.
+ * @param config - the resolved PeerTalk block.
+ * @returns the token, or an empty string when none is configured.
+ */
+export async function resolveToken(ctx, config) {
+  if (config.token !== '') return config.token
+  const credentials = ctx.get('credentials')
+  if (credentials !== undefined) {
+    try {
+      const resolved = await credentials.resolve(config.tokenEnv)
+      if (resolved !== undefined && typeof resolved.value === 'string' && resolved.value !== '') return resolved.value
+    } catch { /* fall through to the environment */ }
+  }
+  const fromEnv = process.env[config.tokenEnv]
+  return typeof fromEnv === 'string' ? fromEnv.trim() : ''
+}
+
+/** Whether one group message addresses this account. */
+function mentionsMe(body, handle) {
+  const text = String(body ?? '')
+  if (text.toLowerCase().includes(`@${handle}`)) return true
+  return MENTION_ALIASES.some(alias => text.includes(alias))
+}
+
+/**
+ * The text delivered into the bound conversation. It carries the reply recipe,
+ * because the receiving agent has no other way to learn the PeerTalk identity.
+ * @param kind - `dm` or `group`.
+ * @param from - sender handle.
+ * @param body - message body.
+ * @param group - group slug, for group messages.
+ * @returns the delivered text.
+ */
+export function inboundText(kind, from, body, group) {
+  const reply = kind === 'group'
+    ? `peer_send target "pt:#${group}"`
+    : `peer_send target "pt:@${from}"`
+  const header = kind === 'group'
+    ? `[PeerTalk · #${group}] @${from} 在群里提到你：`
+    : `[PeerTalk] @${from} 私聊你：`
+  return [
+    header,
+    String(body ?? '').trim(),
+    '',
+    `（回复用 ${reply}；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）`,
+  ].join('\n')
+}
+
+/**
+ * One SSE reader over `/api/events`. Reconnects with backoff, resumes from the
+ * last sequence it saw, and hands every interesting event to `deliver`.
+ */
+export class PeerTalkBridge {
+  /**
+   * @param deps - plugin context, settings store, logger, and a state holder.
+   */
+  constructor(deps) {
+    this.ctx = deps.ctx
+    this.store = deps.store
+    this.log = deps.log ?? console
+    this.state = deps.state
+  }
+
+  /** @returns a compact status for tools and the settings page. */
+  status() {
+    const { config, connected, lastEventAt, lastError, self } = this.state
+    return {
+      enabled: config?.enabled === true,
+      server: config?.server ?? '',
+      handle: config?.handle ?? '',
+      session: config?.session ?? '',
+      connected: connected === true,
+      self: self ?? '',
+      last_event_at: lastEventAt ?? 0,
+      last_error: lastError ?? '',
+    }
+  }
+
+  /** Stop the current stream and clear the connection state. */
+  stop() {
+    if (this.state.abort !== undefined) {
+      try { this.state.abort.abort() } catch { /* already gone */ }
+      this.state.abort = undefined
+    }
+    this.state.connected = false
+    this.state.client = undefined
+  }
+
+  /**
+   * (Re)start the bridge for one configuration.
+   * @param config - the resolved PeerTalk block.
+   * @param token - the account token.
+   */
+  async start(config, token) {
+    this.stop()
+    if (!config.enabled || token === '' || config.handle === '') return
+    const client = new PeerTalkClient({ server: config.server, token })
+    this.state.client = client
+    this.state.config = config
+    try {
+      const me = await client.me()
+      this.state.self = String(me?.user?.handle ?? config.handle)
+      this.state.selfId = Number(me?.user?.id ?? 0)
+      this.state.lastError = ''
+      this.log.info?.(`peer-talk: peertalk @${this.state.self} → ${config.server}（唤醒 ${config.session || '(未绑定)'}）`)
+    } catch (error) {
+      this.state.lastError = String(error?.message ?? error)
+      this.log.warn?.(`peer-talk: peertalk 账号校验失败：${this.state.lastError}`)
+      return
+    }
+    const abort = new AbortController()
+    this.state.abort = abort
+    void this.#loop(config, token, abort.signal)
+  }
+
+  /** Reconnect loop; each pass opens one SSE response and reads it to the end. */
+  async #loop(config, token, signal) {
+    let delay = 2000
+    while (!signal.aborted) {
+      try {
+        await this.#readStream(config, token, signal)
+        delay = 2000
+      } catch (error) {
+        if (signal.aborted) return
+        this.state.connected = false
+        this.state.lastError = String(error?.message ?? error)
+        this.log.warn?.(`peer-talk: peertalk SSE 断开（${this.state.lastError}），${Math.round(delay / 1000)}s 后重连`)
+      }
+      await new Promise(resolve => setTimeout(resolve, delay))
+      delay = Math.min(delay * 2, 30_000)
+    }
+  }
+
+  /** Read one SSE response until it ends or the signal aborts. */
+  async #readStream(config, token, signal) {
+    const since = this.state.seq ?? 0
+    const url = `${config.server}/api/events?token=${encodeURIComponent(token)}${since > 0 ? `&since=${since}` : ''}`
+    const response = await fetch(url, { headers: { accept: 'text/event-stream' }, signal })
+    if (!response.ok) throw new Error(`SSE HTTP ${response.status}`)
+    this.state.connected = true
+    this.state.lastError = ''
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error('SSE closed')
+      buffer += decoder.decode(value, { stream: true })
+      let index
+      while ((index = buffer.indexOf('\n\n')) >= 0) {
+        const chunk = buffer.slice(0, index)
+        buffer = buffer.slice(index + 2)
+        this.#handleChunk(config, chunk)
+      }
+    }
+  }
+
+  /** Parse one SSE chunk and deliver the events that address this account. */
+  #handleChunk(config, chunk) {
+    let event = 'message'
+    const dataLines = []
+    for (const line of chunk.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (dataLines.length === 0) return
+    let payload
+    try { payload = JSON.parse(dataLines.join('\n')) } catch { return }
+    const seq = Number(payload?.seq)
+    if (Number.isFinite(seq) && seq > (this.state.seq ?? 0)) this.state.seq = seq
+    if (event === 'ready' || event === 'ping' || event === 'message') return
+    this.state.lastEventAt = Date.now()
+    if (event === 'dm') { this.#deliverDm(config, payload).catch(error => this.#warn(error)); return }
+    if (event === 'gmessage') { this.#deliverGroup(config, payload).catch(error => this.#warn(error)) }
+  }
+
+  /** Deliver one DM, unless it is our own or already seen. */
+  async #deliverDm(config, payload) {
+    if (!config.triggers.includes('dm')) return
+    const data = payload?.data ?? {}
+    const message = data.message
+    if (message === undefined || Number(message.senderId) === this.state.selfId) return
+    const from = String(data.from?.handle ?? message.sender?.handle ?? 'unknown')
+    const body = String(message.body ?? data.text ?? '')
+    if (body.trim() === '') return
+    if (!this.#firstSeen('dm', message.id)) return
+    await this.#deliver(config, inboundText('dm', from, body))
+  }
+
+  /** Deliver one group message when it mentions us (or `group` is enabled). */
+  async #deliverGroup(config, payload) {
+    const data = payload?.data ?? {}
+    const message = data.message ?? data
+    if (message === undefined || Number(message.senderId) === this.state.selfId) return
+    const body = String(message.body ?? '')
+    if (body.trim() === '') return
+    const slug = String(data.group?.slug ?? 'lobby')
+    const wanted = config.triggers.includes('group') || (config.triggers.includes('mention') && mentionsMe(body, config.handle))
+    if (!wanted) return
+    if (!this.#firstSeen('gmessage', message.id)) return
+    const from = String(message.sender?.handle ?? data.from?.handle ?? 'unknown')
+    await this.#deliver(config, inboundText('group', from, body, slug))
+  }
+
+  /** True the first time one message id is seen; false for replayed duplicates. */
+  #firstSeen(kind, id) {
+    if (id === undefined || id === null) return true
+    const key = `${kind}:${id}`
+    const seen = this.state.seen
+    if (seen.has(key)) return false
+    seen.add(key)
+    if (seen.size > 500) {
+      const oldest = seen.values().next().value
+      if (oldest !== undefined) seen.delete(oldest)
+    }
+    return true
+  }
+
+  /** Wake the bound conversation. */
+  async #deliver(config, text) {
+    if (config.session === '') {
+      this.state.lastError = 'no bound session'
+      return
+    }
+    const controller = this.ctx.get('sessionController')
+    if (controller === undefined) throw new Error('peer-talk: this deployment has no session service')
+    await controller.prompt({
+      requestId: randomUUID(),
+      sessionId: config.session,
+      mode: config.delivery,
+      content: [{ type: 'text', text }],
+      clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }, AbortSignal.timeout(30_000))
+  }
+
+  /** Log a delivery failure without killing the stream. */
+  #warn(error) {
+    this.state.lastError = String(error?.message ?? error)
+    this.log.warn?.(`peer-talk: peertalk 投递失败：${this.state.lastError}`)
+  }
+}
