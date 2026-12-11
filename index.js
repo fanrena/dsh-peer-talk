@@ -1033,7 +1033,7 @@ export function apply(ctx, config) {
 
   registerTool(ctx, log, {
     name: 'peer_bind',
-    description: 'Bind this conversation as the receiver of the PeerTalk account configured in settings: incoming private messages and group mentions then wake this conversation, and it can answer with peer_send to "pt:@handle". Bind one conversation per account; pass unbind to detach.',
+    description: 'Bind this conversation as the receiver of the PeerTalk account configured in settings: incoming private messages wake it, and group messages do too depending on the peertalk.groupMode setting (mention / all / off). It answers with peer_send to "pt:@handle" or "pt:#group". Bind one conversation per account; pass unbind to detach.',
     parameters: {
       type: 'object',
       properties: {

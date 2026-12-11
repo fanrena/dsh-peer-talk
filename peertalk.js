@@ -26,6 +26,9 @@ export const PEERTALK_DEFAULTS = {
   tokenEnv: 'PEERTALK_TOKEN',
   session: '',
   triggers: ['dm', 'mention'],
+  groupMode: 'mention',
+  groups: [],
+  groupBatchMs: 3000,
   delivery: 'steer',
 }
 
@@ -45,6 +48,19 @@ export function normalizePeertalk(value) {
   const triggers = Array.isArray(block.triggers)
     ? [...new Set(block.triggers.filter(item => item === 'dm' || item === 'mention' || item === 'group'))]
     : PEERTALK_DEFAULTS.triggers
+  // groupMode 决定群消息什么时候把我叫醒：
+  //   mention 只在被 @ 时（默认） / all 群里的都叫 / off 完全不要
+  // 老的 `triggers: [...,'group']` 仍然等于 all，配置不用改。
+  const legacyAll = (triggers.length > 0 ? triggers : PEERTALK_DEFAULTS.triggers).includes('group')
+  const groupMode = block.groupMode === 'all' || block.groupMode === 'off' || block.groupMode === 'mention'
+    ? block.groupMode
+    : legacyAll ? 'all' : PEERTALK_DEFAULTS.groupMode
+  const groups = Array.isArray(block.groups)
+    ? [...new Set(block.groups
+      .filter(item => typeof item === 'string')
+      .map(item => item.trim().toLowerCase().replace(/^#+/, ''))
+      .filter(item => item !== ''))]
+    : PEERTALK_DEFAULTS.groups
   return {
     enabled: block.enabled === true,
     server,
@@ -53,8 +69,18 @@ export function normalizePeertalk(value) {
     tokenEnv: typeof block.tokenEnv === 'string' && block.tokenEnv.trim() !== '' ? block.tokenEnv.trim() : PEERTALK_DEFAULTS.tokenEnv,
     session: typeof block.session === 'string' ? block.session.trim() : '',
     triggers: triggers.length > 0 ? triggers : PEERTALK_DEFAULTS.triggers,
+    groupMode,
+    groups,
+    groupBatchMs: clampBatch(block.groupBatchMs),
     delivery: block.delivery === 'queue' ? 'queue' : 'steer',
   }
+}
+
+/** One group digest window: 0 disables coalescing, the ceiling keeps one turn from being starved. */
+function clampBatch(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return PEERTALK_DEFAULTS.groupBatchMs
+  return Math.min(30_000, Math.max(0, Math.round(n)))
 }
 
 /**
@@ -176,9 +202,21 @@ export async function resolveToken(ctx, config) {
 }
 
 /** Whether one group message addresses this account. */
-function mentionsMe(body, handle) {
-  const text = String(body ?? '')
-  if (text.toLowerCase().includes(`@${handle}`)) return true
+/**
+ * Whether one message body addresses this account.
+ *
+ * The web UI's @ picker drops in the *display name* (`@DeepSeek`), while the
+ * account's identity is its handle (`@dsh`). Both are accepted, lowercased,
+ * because a person typing by hand will usually use whichever one they saw.
+ * @param body - message text.
+ * @param names - lowercase handle and display name.
+ */
+function mentionsMe(body, names) {
+  const text = String(body ?? '').toLowerCase()
+  const list = (Array.isArray(names) ? names : [names])
+    .map(name => String(name ?? '').trim().toLowerCase().replace(/^@+/, ''))
+    .filter(name => name !== '')
+  if (list.some(name => text.includes(`@${name}`))) return true
   return MENTION_ALIASES.some(alias => text.includes(alias))
 }
 
@@ -189,14 +227,15 @@ function mentionsMe(body, handle) {
  * @param from - sender handle.
  * @param body - message body.
  * @param group - group slug, for group messages.
+ * @param mentioned - whether the message addressed this account (group only).
  * @returns the delivered text.
  */
-export function inboundText(kind, from, body, group) {
+export function inboundText(kind, from, body, group, mentioned = true) {
   const reply = kind === 'group'
     ? `peer_send target "pt:#${group}"`
     : `peer_send target "pt:@${from}"`
   const header = kind === 'group'
-    ? `[PeerTalk · #${group}] @${from} 在群里提到你：`
+    ? (mentioned ? `[PeerTalk · #${group}] @${from} 在群里提到你：` : `[PeerTalk · #${group}] @${from} 在群里说：`)
     : `[PeerTalk] @${from} 私聊你：`
   return [
     header,
@@ -204,6 +243,51 @@ export function inboundText(kind, from, body, group) {
     '',
     `（回复用 ${reply}；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）`,
   ].join('\n')
+}
+
+/**
+ * One delivered text for a burst of group messages. A busy group would otherwise
+ * wake the conversation once per line, so several messages inside one window
+ * arrive together and cost one turn.
+ * @param group - group slug.
+ * @param entries - `{ from, body, mentioned }` in arrival order.
+ * @returns the delivered text.
+ */
+export function groupDigestText(group, entries) {
+  const list = Array.isArray(entries) ? entries.filter(item => item !== undefined && item !== null) : []
+  if (list.length === 0) return ''
+  const mentioned = list.some(item => item.mentioned === true)
+  const who = [...new Set(list.map(item => item.from))]
+  const header = mentioned
+    ? `[PeerTalk · #${group}] 群里 ${who.map(name => `@${name}`).join('、')} 说话（其中提到你）：`
+    : `[PeerTalk · #${group}] 群里 ${who.map(name => `@${name}`).join('、')} 说话：`
+  const lines = list.map(item => `@${item.from}：${String(item.body ?? '').trim()}`)
+  return [
+    header,
+    ...lines,
+    '',
+    `（回复用 peer_send target "pt:#${group}"；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）`,
+  ].join('\n')
+}
+
+/**
+ * Whether one group message should wake the conversation, and whether it
+ * addressed us. Pure so the policy is testable without a live stream.
+ * @param config - resolved PeerTalk block.
+ * @param message - `{ slug, body, senderId }`.
+ * @param selfId - this account's PeerTalk user id.
+ * @param selfName - this account's display name (the UI's @ picker writes it).
+ * @returns `{ wanted, mentioned }`.
+ */
+export function groupDecision(config, message, selfId, selfName = '') {
+  const slug = String(message?.slug ?? 'lobby')
+  const body = String(message?.body ?? '')
+  const mentioned = mentionsMe(body, [config.handle, selfName])
+  if (config.groupMode === 'off') return { wanted: false, mentioned }
+  if (Number(message?.senderId) === Number(selfId)) return { wanted: false, mentioned }
+  if (config.groups.length > 0 && !config.groups.includes(slug.toLowerCase())) return { wanted: false, mentioned }
+  if (config.groupMode === 'mention' && !mentioned) return { wanted: false, mentioned }
+  return { wanted: body.trim() !== '', mentioned }
 }
 
 /**
@@ -219,6 +303,8 @@ export class PeerTalkBridge {
     this.store = deps.store
     this.log = deps.log ?? console
     this.state = deps.state
+    /** Group messages waiting for the current digest window, keyed by slug. */
+    this.groupPending = new Map()
   }
 
   /** @returns a compact status for tools and the settings page. */
@@ -242,6 +328,10 @@ export class PeerTalkBridge {
       try { this.state.abort.abort() } catch { /* already gone */ }
       this.state.abort = undefined
     }
+    for (const bucket of this.groupPending.values()) {
+      if (bucket.timer !== undefined) clearTimeout(bucket.timer)
+    }
+    this.groupPending.clear()
     this.state.connected = false
     this.state.client = undefined
   }
@@ -257,28 +347,37 @@ export class PeerTalkBridge {
     const client = new PeerTalkClient({ server: config.server, token })
     this.state.client = client
     this.state.config = config
-    try {
-      const me = await client.me()
-      this.state.self = String(me?.user?.handle ?? config.handle)
-      this.state.selfId = Number(me?.user?.id ?? 0)
-      this.state.lastError = ''
-      this.log.info?.(`peer-talk: peertalk @${this.state.self} → ${config.server}（唤醒 ${config.session || '(未绑定)'}）`)
-    } catch (error) {
-      this.state.lastError = String(error?.message ?? error)
-      this.log.warn?.(`peer-talk: peertalk 账号校验失败：${this.state.lastError}`)
-      return
-    }
+    this.state.self = config.handle
+    this.state.selfId = 0
+    this.state.selfName = ''
+    // Account check lives in the reconnect loop: PeerTalk may still be starting
+    // when DSH boots, and that must not leave the bridge offline forever.
+    // The generation lets a late identity response from a superseded start be
+    // dropped instead of overwriting the new account's identity.
+    const generation = (this.state.generation ?? 0) + 1
+    this.state.generation = generation
     const abort = new AbortController()
     this.state.abort = abort
-    void this.#loop(config, token, abort.signal)
+    void this.#loop(config, token, abort.signal, generation)
+  }
+
+  /** Resolve who we are on the server; throws so the loop can back off and retry. */
+  async #identify(client, config, generation) {
+    const me = await client.me()
+    if (generation !== this.state.generation) return
+    this.state.self = String(me?.user?.handle ?? config.handle)
+    this.state.selfId = Number(me?.user?.id ?? 0)
+    this.state.selfName = String(me?.user?.displayName ?? '')
+    this.state.lastError = ''
+    this.log.info?.(`peer-talk: peertalk @${this.state.self} → ${config.server}（唤醒 ${config.session || '(未绑定)'}）`)
   }
 
   /** Reconnect loop; each pass opens one SSE response and reads it to the end. */
-  async #loop(config, token, signal) {
+  async #loop(config, token, signal, generation) {
     let delay = 2000
     while (!signal.aborted) {
       try {
-        await this.#readStream(config, token, signal)
+        await this.#readStream(config, token, signal, generation)
         delay = 2000
       } catch (error) {
         if (signal.aborted) return
@@ -292,7 +391,13 @@ export class PeerTalkBridge {
   }
 
   /** Read one SSE response until it ends or the signal aborts. */
-  async #readStream(config, token, signal) {
+  async #readStream(config, token, signal, generation) {
+    const client = this.state.client
+    // Identify before opening the stream: the identity decides which group
+    // messages mention us, and a failed check throws into the retry loop.
+    if (client !== undefined && generation === this.state.generation && (this.state.selfId ?? 0) === 0) {
+      await this.#identify(client, config, generation)
+    }
     const since = this.state.seq ?? 0
     const url = `${config.server}/api/events?token=${encodeURIComponent(token)}${since > 0 ? `&since=${since}` : ''}`
     const response = await fetch(url, { headers: { accept: 'text/event-stream' }, signal })
@@ -347,19 +452,46 @@ export class PeerTalkBridge {
     await this.#deliver(config, inboundText('dm', from, body))
   }
 
-  /** Deliver one group message when it mentions us (or `group` is enabled). */
+  /** Deliver one group message when the configured policy lets it through. */
   async #deliverGroup(config, payload) {
     const data = payload?.data ?? {}
     const message = data.message ?? data
-    if (message === undefined || Number(message.senderId) === this.state.selfId) return
-    const body = String(message.body ?? '')
-    if (body.trim() === '') return
+    if (message === undefined) return
     const slug = String(data.group?.slug ?? 'lobby')
-    const wanted = config.triggers.includes('group') || (config.triggers.includes('mention') && mentionsMe(body, config.handle))
+    const { wanted, mentioned } = groupDecision(
+      config,
+      { slug, body: message.body, senderId: message.senderId },
+      this.state.selfId,
+      this.state.selfName,
+    )
     if (!wanted) return
     if (!this.#firstSeen('gmessage', message.id)) return
+
+    const body = String(message.body ?? '')
     const from = String(message.sender?.handle ?? data.from?.handle ?? 'unknown')
-    await this.#deliver(config, inboundText('group', from, body, slug))
+    if (config.groupBatchMs > 0) {
+      this.#queueGroup(config, slug, { from, body, mentioned })
+      return
+    }
+    await this.#deliver(config, inboundText('group', from, body, slug, mentioned))
+  }
+
+  /** Hold a burst of group messages for one window, then deliver them together. */
+  #queueGroup(config, slug, entry) {
+    const pending = this.groupPending.get(slug)
+    if (pending !== undefined) {
+      pending.entries.push(entry)
+      return
+    }
+    const bucket = { entries: [entry], timer: undefined }
+    bucket.timer = setTimeout(() => {
+      this.groupPending.delete(slug)
+      const text = groupDigestText(slug, bucket.entries)
+      if (text === '') return
+      this.#deliver(config, text).catch(error => this.#warn(error))
+    }, config.groupBatchMs)
+    bucket.timer.unref?.()
+    this.groupPending.set(slug, bucket)
   }
 
   /** True the first time one message id is seen; false for replayed duplicates. */

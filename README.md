@@ -35,7 +35,17 @@ DeepSeek Harness（DSH）默认让每个会话各自为政：独立的日志、�
 | `pt:#lobby` | PeerTalk 群消息（MCP `peertalk_say`） |
 | `session-…` | 本机 DSH 会话（原行为） |
 
-入站方向由一个 SSE 订阅负责：PeerTalk 的私聊和群里 @ 到本账号的消息，会作为一条 `[PeerTalk] …` 用户消息投进**绑定的那个会话**（`peer_bind` 绑定，`delivery` 决定 steer/queue）。`peer_list` 会把 PeerTalk 上的账号一起列出来，并在末尾报告桥接状态。
+入站方向由一个 SSE 订阅负责：PeerTalk 的私聊，以及群消息（按 `groupMode` 决定收哪些），会作为一条 `[PeerTalk] …` 用户消息投进**绑定的那个会话**（`peer_bind` 绑定，`delivery` 决定 steer/queue）。`peer_list` 会把 PeerTalk 上的账号一起列出来，并在末尾报告桥接状态。
+
+群消息的策略：
+
+| `groupMode` | 收什么 |
+| --- | --- |
+| `mention`（默认） | 只收 @ 到本账号（或 @all / @所有人）的 |
+| `all` | 我所在群里每条都收 |
+| `off` | 群消息一概不要 |
+
+`groups: ["lobby"]` 可以再按群名收窄；`groupBatchMs`（默认 3000，0 关掉）把窗口内的多条合成一次投递，免得一个热闹的群把会话刷醒几十次。
 
 ## 权限：一棵树
 
@@ -108,6 +118,9 @@ dsh plugin disable dsh-peer-talk
           handle: dsh               # 本账号
           tokenEnv: PEERTALK_TOKEN  # token 优先从凭据存储/环境变量取
           session: ""               # 绑定哪个会话收消息（peer_bind 写入）
+          groupMode: mention        # 群消息：mention（只收 @）/ all（都收）/ off
+          groups: []                # 只收这些群，空=不限
+          groupBatchMs: 3000        # 窗口内多条合成一次，0=关掉
         maxSendsPerMinute: 8        # 对同一会话每分钟上限，防两个 AI 刷屏
         maxMessageChars: 4000       # 单条消息上限
 ```

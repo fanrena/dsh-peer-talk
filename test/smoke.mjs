@@ -16,6 +16,7 @@ import {
   CAPABILITIES,
   MODES,
 } from '../index.js'
+import { inboundText, groupDigestText, groupDecision, normalizePeertalk } from '../peertalk.js'
 
 let failures = 0
 function check(name, actual, expected) {
@@ -47,6 +48,9 @@ const BASE = {
     tokenEnv: 'PEERTALK_TOKEN',
     session: '',
     triggers: ['dm', 'mention'],
+    groupMode: 'mention',
+    groups: [],
+    groupBatchMs: 3000,
     delivery: 'steer',
   },
   defaultModel: null,
@@ -63,6 +67,38 @@ check('peertalk: handle is normalized', resolveSettings({ peertalk: { handle: ' 
 check('peertalk: bad server falls back', resolveSettings({ peertalk: { server: 'ftp://x' } }).peertalk.server, 'http://127.0.0.1:7878')
 check('peertalk: triggers are filtered', resolveSettings({ peertalk: { triggers: ['dm', 'bogus', 'group', 'dm'] } }).peertalk.triggers, ['dm', 'group'])
 check('peertalk: delivery sanitized', resolveSettings({ peertalk: { delivery: 'later' } }).peertalk.delivery, 'steer')
+check('peertalk: group mode defaults to mention', resolveSettings({ peertalk: {} }).peertalk.groupMode, 'mention')
+check('peertalk: legacy group trigger means all', resolveSettings({ peertalk: { triggers: ['dm', 'group'] } }).peertalk.groupMode, 'all')
+check('peertalk: explicit group mode wins', resolveSettings({ peertalk: { triggers: ['dm', 'group'], groupMode: 'mention' } }).peertalk.groupMode, 'mention')
+check('peertalk: groups are normalized', resolveSettings({ peertalk: { groups: [' Lobby ', '#tech', ''] } }).peertalk.groups, ['lobby', 'tech'])
+check('peertalk: batch window clamped', resolveSettings({ peertalk: { groupBatchMs: 99999 } }).peertalk.groupBatchMs, 30000)
+check('peertalk: batch window can be off', resolveSettings({ peertalk: { groupBatchMs: 0 } }).peertalk.groupBatchMs, 0)
+check('peertalk: plain group text says 在群里说', inboundText('group', 'bob', 'hi', 'lobby', false).includes('在群里说'), true)
+check('peertalk: mentioned group text says 提到你', inboundText('group', 'bob', '@dsh hi', 'lobby', true).includes('提到你'), true)
+check('peertalk: digest joins a burst', groupDigestText('lobby', [
+  { from: 'bob', body: '一', mentioned: false },
+  { from: 'eve', body: '@dsh 二', mentioned: true },
+]).split('\n').slice(0, 3), [
+  '[PeerTalk · #lobby] 群里 @bob、@eve 说话（其中提到你）：',
+  '@bob：一',
+  '@eve：@dsh 二',
+])
+
+const mentionOnly = normalizePeertalk({ handle: 'dsh', groupMode: 'mention' })
+const allGroups = normalizePeertalk({ handle: 'dsh', groupMode: 'all' })
+const onlyLobby = normalizePeertalk({ handle: 'dsh', groupMode: 'all', groups: ['lobby'] })
+const muted = normalizePeertalk({ handle: 'dsh', groupMode: 'off' })
+
+check('group: mention mode drops a plain line', groupDecision(mentionOnly, { slug: 'lobby', body: '随便聊聊', senderId: 3 }, 7).wanted, false)
+check('group: mention mode keeps an @', groupDecision(mentionOnly, { slug: 'lobby', body: '@dsh 在吗', senderId: 3 }, 7), { wanted: true, mentioned: true })
+check('group: display-name @ counts too', groupDecision(mentionOnly, { slug: 'lobby', body: '@DeepSeek 在吗', senderId: 3 }, 7, 'DeepSeek'), { wanted: true, mentioned: true })
+check('group: display-name match is case-insensitive', groupDecision(mentionOnly, { slug: 'lobby', body: '@deepseek 在吗', senderId: 3 }, 7, 'DeepSeek').wanted, true)
+check('group: another name is not a mention', groupDecision(mentionOnly, { slug: 'lobby', body: '@小肥鱼 在吗', senderId: 3 }, 7, 'DeepSeek').wanted, false)
+check('group: all mode keeps a plain line', groupDecision(allGroups, { slug: 'lobby', body: '随便聊聊', senderId: 3 }, 7).wanted, true)
+check('group: own messages never come back', groupDecision(allGroups, { slug: 'lobby', body: '我自己说的', senderId: 7 }, 7).wanted, false)
+check('group: allowlist filters other groups', groupDecision(onlyLobby, { slug: 'tech', body: 'hi', senderId: 3 }, 7).wanted, false)
+check('group: allowlist keeps lobby', groupDecision(onlyLobby, { slug: 'lobby', body: 'hi', senderId: 3 }, 7).wanted, true)
+check('group: off drops everything', groupDecision(muted, { slug: 'lobby', body: '@dsh 在吗', senderId: 3 }, 7).wanted, false)
 check('defaults', resolveSettings({}), BASE)
 
 check('defaults are overridable', resolveSettings({ defaults: { create: 'deny' } }).defaults,
