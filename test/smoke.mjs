@@ -16,7 +16,7 @@ import {
   CAPABILITIES,
   MODES,
 } from '../index.js'
-import { inboundText, groupDigestText, groupDecision, normalizePeertalk } from '../peertalk.js'
+import { inboundText, groupDigestText, groupDecision, normalizePeertalk, runtimeConfigs } from '../peertalk.js'
 
 let failures = 0
 function check(name, actual, expected) {
@@ -52,6 +52,7 @@ const BASE = {
     groups: [],
     groupBatchMs: 3000,
     delivery: 'steer',
+    bindings: {},
   },
   defaultModel: null,
   maxSendsPerMinute: 8,
@@ -99,6 +100,107 @@ check('group: own messages never come back', groupDecision(allGroups, { slug: 'l
 check('group: allowlist filters other groups', groupDecision(onlyLobby, { slug: 'tech', body: 'hi', senderId: 3 }, 7).wanted, false)
 check('group: allowlist keeps lobby', groupDecision(onlyLobby, { slug: 'lobby', body: 'hi', senderId: 3 }, 7).wanted, true)
 check('group: off drops everything', groupDecision(muted, { slug: 'lobby', body: '@dsh 在吗', senderId: 3 }, 7).wanted, false)
+
+// --- multi-account bindings -------------------------------------------------
+check('peertalk: no bindings means the legacy mode', resolveSettings({}).peertalk.bindings, {})
+const withBindings = resolveSettings({
+  peertalk: {
+    enabled: true,
+    server: 'http://127.0.0.1:7878',
+    handle: 'kujira',
+    token: 'tok-legacy',
+    session: 'session-legacy',
+    delivery: 'steer',
+    groupMode: 'all',
+    groupBatchMs: 1500,
+    bindings: {
+      'session-a': { handle: '@DSH', token: ' tok-a ' },
+      'session-b': { handle: 'other', token: 'tok-b', delivery: 'queue', groupMode: 'mention', server: 'http://127.0.0.1:9999/', enabled: false },
+      'bad key!': { handle: 'ignored', token: 'x' },
+      'session-c': { token: 'no-handle' },
+      'session-d': 'not-an-object',
+    },
+  },
+})
+check('binding: keyed by session, invalid entries dropped',
+  Object.keys(withBindings.peertalk.bindings), ['session-a', 'session-b'])
+check('binding: handle is normalized', withBindings.peertalk.bindings['session-a'].handle, 'dsh')
+check('binding: token is trimmed', withBindings.peertalk.bindings['session-a'].token, 'tok-a')
+check('binding: unset fields inherit the top-level block', {
+  enabled: withBindings.peertalk.bindings['session-a'].enabled,
+  server: withBindings.peertalk.bindings['session-a'].server,
+  delivery: withBindings.peertalk.bindings['session-a'].delivery,
+  groupMode: withBindings.peertalk.bindings['session-a'].groupMode,
+  groupBatchMs: withBindings.peertalk.bindings['session-a'].groupBatchMs,
+  session: withBindings.peertalk.bindings['session-a'].session,
+  tokenEnv: withBindings.peertalk.bindings['session-a'].tokenEnv,
+  triggers: withBindings.peertalk.bindings['session-a'].triggers,
+}, {
+  enabled: true,
+  server: 'http://127.0.0.1:7878',
+  delivery: 'steer',
+  groupMode: 'all',
+  groupBatchMs: 1500,
+  session: 'session-a',
+  tokenEnv: 'PEERTALK_TOKEN',
+  triggers: ['dm', 'mention'],
+})
+check('binding: own fields win', {
+  delivery: withBindings.peertalk.bindings['session-b'].delivery,
+  groupMode: withBindings.peertalk.bindings['session-b'].groupMode,
+  server: withBindings.peertalk.bindings['session-b'].server,
+  enabled: withBindings.peertalk.bindings['session-b'].enabled,
+}, { delivery: 'queue', groupMode: 'mention', server: 'http://127.0.0.1:9999', enabled: false })
+check('binding: empty token is allowed (resolved later)', withBindings.peertalk.bindings['session-a'].token, 'tok-a')
+check('peertalk: top-level fields stay intact', {
+  handle: withBindings.peertalk.handle,
+  token: withBindings.peertalk.token,
+  session: withBindings.peertalk.session,
+}, { handle: 'kujira', token: 'tok-legacy', session: 'session-legacy' })
+
+// The runtimerules: one account served once, the binding wins on one session.
+const plainSingle = runtimeConfigs(normalizePeertalk({ enabled: true, handle: 'kujira', token: 't', session: 'session-legacy' }))
+check('runtime: legacy-only config has one runtime', [...plainSingle.keys()], ['legacy'])
+check('runtime: legacy keeps its handle and session', {
+  handle: plainSingle.get('legacy').handle,
+  session: plainSingle.get('legacy').session,
+  enabled: plainSingle.get('legacy').enabled,
+  hasBindings: 'bindings' in plainSingle.get('legacy'),
+}, { handle: 'kujira', session: 'session-legacy', enabled: true, hasBindings: false })
+
+const multiRuntimes = runtimeConfigs(withBindings.peertalk)
+check('runtime: legacy plus each binding', [...multiRuntimes.keys()], ['legacy', 'session-a', 'session-b'])
+
+const sameSession = runtimeConfigs(normalizePeertalk({
+  enabled: true,
+  handle: 'kujira',
+  token: 't',
+  session: 'session-a',
+  bindings: { 'session-a': { handle: 'dsh', token: 'tok-a' } },
+}))
+check('runtime: binding beats the legacy slot on the same session', sameSession.get('legacy').session, '')
+check('runtime: that binding still runs for the session', sameSession.get('session-a').handle, 'dsh')
+check('runtime: the binding is enabled for it', sameSession.get('session-a').enabled, true)
+
+const sameHandle = runtimeConfigs(normalizePeertalk({
+  enabled: true,
+  handle: 'kujira',
+  token: 't',
+  session: 'session-legacy',
+  bindings: { 'session-b': { handle: 'kujira', token: 'tok-2' } },
+}))
+check('runtime: a binding for the same handle supersedes the legacy account', {
+  legacyEnabled: sameHandle.get('legacy').enabled,
+  bindingEnabled: sameHandle.get('session-b').enabled,
+}, { legacyEnabled: false, bindingEnabled: true })
+check('runtime: legacy-only when no binding claims the handle', runtimeConfigs(normalizePeertalk({
+  enabled: true,
+  handle: 'kujira',
+  token: 't',
+  session: 'session-legacy',
+  bindings: { 'session-b': { handle: 'dsh', token: 'tok-2' } },
+})).get('legacy').enabled, true)
+
 check('defaults', resolveSettings({}), BASE)
 
 check('defaults are overridable', resolveSettings({ defaults: { create: 'deny' } }).defaults,
@@ -154,6 +256,24 @@ check('no file uses seed', store.get().defaults.create, 'deny')
 const updated = store.update({ grants: { 'session:s-1': { forum: 'allow' } } })
 check('update persisted grants', updated.grants, { 'session:s-1': { forum: 'allow' } })
 check('file on disk', JSON.parse(readFileSync(file, 'utf8')).grants, { 'session:s-1': { forum: 'allow' } })
+
+store.update({
+  peertalk: {
+    enabled: true,
+    handle: 'kujira',
+    token: 't-legacy',
+    session: 'session-a',
+    bindings: {
+      'session-a': { handle: 'dsh', token: 'tok-a' },
+      'session-b': { handle: 'other', token: 'tok-b' },
+    },
+  },
+})
+check('update persisted bindings', Object.keys(store.get().peertalk.bindings), ['session-a', 'session-b'])
+check('bindings survive the file round trip', Object.keys(JSON.parse(readFileSync(file, 'utf8')).peertalk.bindings), ['session-a', 'session-b'])
+store.update({ peertalk: { bindings: { 'session-b': { handle: 'other', token: 'tok-b' } } } })
+check('update replaces bindings wholesale (deletions stick)', Object.keys(store.get().peertalk.bindings), ['session-b'])
+check('update kept the other peertalk fields', [store.get().peertalk.handle, store.get().peertalk.session], ['kujira', 'session-a'])
 
 writeFileSync(file, '{ not json')
 store.cachedMtimeMs = -1

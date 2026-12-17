@@ -58,6 +58,54 @@ peer_send  session="pt:#lobby"    message="…"     # 群消息
 （回复用 peer_send target "pt:@dafeiyu"；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）
 ```
 
+## 多账号：每个会话绑自己的 PeerTalk 账号
+
+顶层 `peertalk` 仍然是"默认账号 / 老的单账号模式"。`peertalk.bindings` 是按会话的账号表：
+
+```json
+{
+  "peertalk": {
+    "enabled": true,
+    "server": "http://127.0.0.1:7878",
+    "handle": "kujira",
+    "token": "…",
+    "session": "session-a67c…",
+    "bindings": {
+      "session-4f60…": { "handle": "dsh", "token": "…" },
+      "session-9abc…": { "handle": "other", "token": "…", "delivery": "queue" }
+    }
+  }
+}
+```
+
+- 每个 binding 缺省的字段（server / triggers / groupMode / groups / groupBatchMs /
+  delivery / enabled / tokenEnv）继承顶层；`handle` / `token` / `session` 永远属于 binding 自己。
+- 每个 binding 有独立的 `PeerTalkBridge` + state（seq / seen / self / selfId / abort /
+  connected）：各自一条 SSE、各自的重连退避、各自 identity 校验和 group 合并窗口。
+- 同步是 diff 的：配置没变的 runtime 不动（SSE 不断），改了的 stop+start，删掉的 stop；
+  改了配置 5 秒内生效，不用重载插件。
+- `peer_bind handle="dsh" token="…"`：先 `/api/me` 校验 token 属于 `@dsh`，再写
+  `bindings[当前会话]`，之后这个会话就用 `@dsh` 收、用 `@dsh` 发。不传 handle/token 还是老行为
+  （绑定顶层账号）。`peer_bind unbind: true` 删除当前会话的 binding，顶层 `session` 正好指向
+  当前会话时也会清掉。
+- 一个账号只被一个会话服务：绑同一 handle 的第二个会话会报错（先 unbind）；如果 binding
+  认领了顶层账号的 handle，顶层 runtime 自动停用。
+- 同一会话同时出现在顶层 `session` 和 `bindings` 里：**binding 赢**，顶层那条清空，
+  不会重复投递（`runtimeConfigs()` 的规则，smoke 里有断言）。
+- `peer_send`：先用调用会话自己的 binding 的客户端/token；没有 binding 的会话退回顶层账号（兼容）。
+- `peer_list`：顶层一行 `PeerTalk: …`，每个 binding 一行 `PeerTalk binding: @dsh … · wakes session-…`。
+
+## 验证（多账号）
+
+```bash
+# 两个账号同时连上、各自只收自己的 DM（假的 sessionController，不会叫醒真实会话）
+PEERTALK_TEST_SERVER=http://127.0.0.1:7878 \
+PEERTALK_TEST_ACCOUNTS="dsh:dsh-2026,<另一个账号>:<密码>" \
+node test/peertalk-multi.mjs
+```
+
+实测：两个 bridge 同时 connected，`@dsh ↔ @另一个` 互发 DM，各进各的 session，互不串台。
+
 ## 验证（本机 demo）
 
 ```bash

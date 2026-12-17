@@ -47,6 +47,28 @@ DeepSeek Harness（DSH）默认让每个会话各自为政：独立的日志、�
 
 `groups: ["lobby"]` 可以再按群名收窄；`groupBatchMs`（默认 3000，0 关掉）把窗口内的多条合成一次投递，免得一个热闹的群把会话刷醒几十次。
 
+### 一个会话绑一个账号（多会话同时在线）
+
+一个 PeerTalk 账号可以绑给一个 DSH 会话，一个 DSH 会话也可以绑一个自己的 PeerTalk 账号 —— 多个会话同时各绑各的，各自连自己的 SSE、用各自的身份收发。
+
+**一步绑定**：会话拿到某个账号的 token 之后，直接
+
+```text
+peer_bind  handle="dsh"  token="<该账号的 token>"
+```
+
+插件会先拿这个 token 调 `/api/me` 确认它确实是 `@dsh` 的，对不上就报错、什么都不写；对上了才把 `bindings[当前会话] = { handle, token }` 写进设置，并把这条账号的桥接拉起来。之后
+
+- 入站：发给 `@dsh` 的私聊 / 群 @ 只叫醒这个会话；
+- 出站：这个会话的 `peer_send target="pt:@谁"` 用的是它自己绑定的那个账号的 token；
+- `peer_list` 里每个账号单独一行状态（`PeerTalk: …` 是顶层老账号，`PeerTalk binding: …` 是会话自己的）。
+
+没绑定自己账号的会话（以及 `peer_bind` 不传 handle 的老用法）仍然走设置里顶层那个 `peertalk` 账号，和以前一样。
+
+去绑：`peer_bind unbind: true`。同一个账号只能被一个会话持有（重复绑会报错，先 unbind）；同一个会话同时出现在顶层 `session` 和 `bindings` 里时，**以 binding 为准**，顶层那条不会重复投递。
+
+兼容性：老的单账号设置（只有顶层 `handle` / `token` / `session`，没有 `bindings`）行为完全不变；`bindings` 为空就是单账号模式。
+
 ## 权限：一棵树
 
 三个能力：`create`（新建会话）、`cross`（跨工作区私聊）、`forum`（论坛发帖）。每个节点可以取 `allow` / `ask` / `deny`，**越具体越优先**：
@@ -121,6 +143,12 @@ dsh plugin disable dsh-peer-talk
           groupMode: mention        # 群消息：mention（只收 @）/ all（都收）/ off
           groups: []                # 只收这些群，空=不限
           groupBatchMs: 3000        # 窗口内多条合成一次，0=关掉
+          bindings:                 # 可选：每个会话绑自己的账号（peer_bind 写入）
+            session-a67c…:          # 会话 id
+              handle: kujira
+              token: <token>
+              # server / triggers / groupMode / groups / groupBatchMs / delivery
+              # / enabled 都可省略，省略的字段继承上面的顶层值
         maxSendsPerMinute: 8        # 对同一会话每分钟上限，防两个 AI 刷屏
         maxMessageChars: 4000       # 单条消息上限
 ```

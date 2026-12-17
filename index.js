@@ -23,7 +23,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { PEERTALK_DEFAULTS, PeerTalkBridge, normalizePeertalk, resolveToken } from './peertalk.js'
+import { PEERTALK_DEFAULTS, PeerTalkBridge, PeerTalkClient, normalizePeertalk, resolveToken, runtimeConfigs } from './peertalk.js'
 
 /** Plugin identity used by loader diagnostics. */
 export const name = 'peer-talk'
@@ -310,7 +310,7 @@ export function parseModelSpec(raw) {
 /** Patches for these keys replace the stored value instead of merging into it,
  *  because their entries are removed as well as added (a grant must be able to
  *  disappear). */
-const REPLACE_KEYS = new Set(['grants', 'defaults', 'names'])
+const REPLACE_KEYS = new Set(['grants', 'defaults', 'names', 'bindings'])
 
 /**
  * Merge a partial patch into the stored document.
@@ -787,57 +787,151 @@ export function apply(ctx, config) {
   /** Send timestamps per target session, for the per-minute budget. */
   const sentAt = new Map()
 
-  /** PeerTalk bridge: one external account bound to one conversation. */
-  const peertalkState = {
-    config: store.get().peertalk,
-    client: undefined,
-    abort: undefined,
-    connected: false,
-    seq: 0,
-    seen: new Set(),
-    self: '',
-    selfId: 0,
-    lastEventAt: 0,
-    lastError: '',
-  }
-  const peertalk = new PeerTalkBridge({ ctx, store, log, state: peertalkState })
+  /** One live PeerTalk bridge per account: key "legacy" or a binding's session id. */
+  const peertalkRuntimes = new Map()
+  let peertalkChain = Promise.resolve()
 
-  // The settings document is re-read on every change; restart the stream when
-  // the PeerTalk block (server, account, token, binding) actually differs.
-  ctx.effect(() => {
-    let signature = ''
-    let starting = false
-    const sync = async () => {
-      const config = store.get().peertalk
-      const next = JSON.stringify(config)
-      if (next === signature) return
-      signature = next
-      peertalkState.config = config
-      if (!config.enabled) {
-        peertalk.stop()
-        return
-      }
-      if (starting) return
-      starting = true
-      try {
-        const token = await resolveToken(ctx, config)
-        if (token === '') {
-          peertalkState.lastError = `no token (settings.peertalk.token, ${config.tokenEnv}, or the credential store)`
-          peertalk.stop()
-          return
-        }
-        await peertalk.start(config, token)
-      } finally {
-        starting = false
+  /** One runtime: its own state, its own SSE stream, its own reconnect loop. */
+  const newPeertalkRuntime = key => {
+    const state = {
+      config: undefined,
+      client: undefined,
+      abort: undefined,
+      connected: false,
+      seq: 0,
+      seen: new Set(),
+      self: '',
+      selfId: 0,
+      selfName: '',
+      lastEventAt: 0,
+      lastError: '',
+    }
+    return { key, state, signature: '', bridge: new PeerTalkBridge({ ctx, store, log, state }) }
+  }
+
+  /**
+   * What the settings ask for right now: one config per runtime key. The rules
+   * (one account served once, a binding beating the legacy slot on one session)
+   * live in `runtimeConfigs` so they are testable without a harness.
+   */
+  const peertalkDesired = () => runtimeConfigs(store.get().peertalk)
+
+  /** The token a runtime uses: the legacy slot resolves the usual way, a binding must own one. */
+  const peertalkTokenFor = async (key, config) => {
+    const block = store.get().peertalk
+    if (key === 'legacy') return resolveToken(ctx, config)
+    if (config.token !== '') return config.token
+    if (config.handle === block.handle) return resolveToken(ctx, block)
+    if (config.tokenEnv !== block.tokenEnv) return resolveToken(ctx, config)
+    return ''
+  }
+
+  /** Diff the desired runtimes against the live ones: stop removed, restart changed. */
+  const peertalkSyncOnce = async () => {
+    const desired = peertalkDesired()
+    for (const [key, runtime] of peertalkRuntimes) {
+      if (!desired.has(key)) {
+        runtime.bridge.stop()
+        peertalkRuntimes.delete(key)
       }
     }
-    void sync()
-    const timer = setInterval(() => { void sync() }, 5000)
+    for (const [key, config] of desired) {
+      const signature = JSON.stringify(config)
+      let runtime = peertalkRuntimes.get(key)
+      if (runtime !== undefined && runtime.signature === signature) continue
+      if (runtime === undefined) {
+        runtime = newPeertalkRuntime(key)
+        peertalkRuntimes.set(key, runtime)
+      } else {
+        // A different account on the same runtime key must not resume from the
+        // old account's cursor or dedupe set.
+        if (runtime.state.config?.handle !== config.handle) {
+          runtime.state.seq = 0
+          runtime.state.seen.clear()
+        }
+        runtime.bridge.stop()
+      }
+      runtime.signature = signature
+      runtime.state.config = config
+      if (!config.enabled || config.handle === '') continue
+      const token = await peertalkTokenFor(key, config)
+      if (token === '') {
+        runtime.state.lastError = key === 'legacy'
+          ? `no token (settings.peertalk.token, ${config.tokenEnv}, or the credential store)`
+          : `no token for @${config.handle} (bindings["${key}"].token)`
+        continue
+      }
+      runtime.state.lastError = ''
+      await runtime.bridge.start(config, token)
+    }
+  }
+
+  /** Run a sync pass after whatever is already queued; a change awaits this. */
+  const peertalkSync = () => {
+    peertalkChain = peertalkChain
+      .then(() => peertalkSyncOnce())
+      .catch(error => log.warn?.(`peer-talk: peertalk sync failed (${error?.message ?? error})`))
+    return peertalkChain
+  }
+
+  /** The client a conversation sends with: its own binding, else the top-level account. */
+  const peertalkClientFor = async sessionId => {
+    const block = store.get().peertalk
+    const binding = block.bindings[sessionId]
+    const runtime = peertalkRuntimes.get(binding !== undefined ? sessionId : 'legacy')
+    if (runtime !== undefined && runtime.state.client !== undefined) return runtime.state.client
+    const config = binding ?? block
+    if (!config.enabled || config.handle === '') return undefined
+    const token = binding === undefined ? await resolveToken(ctx, block) : await peertalkTokenFor(sessionId, binding)
+    if (token === '') return undefined
+    return new PeerTalkClient({ server: config.server, token })
+  }
+
+  /** Status of every configured account, for peer_list and the model's eyes. */
+  const peertalkStatus = () => {
+    const block = store.get().peertalk
+    const superseded = block.handle !== '' && Object.values(block.bindings).some(binding => binding.handle === block.handle)
+    const legacySession = block.bindings[block.session] === undefined ? block.session : ''
+    const legacyRuntime = peertalkRuntimes.get('legacy')
+    const bindings = Object.entries(block.bindings).map(([session, binding]) => {
+      const runtime = peertalkRuntimes.get(session)
+      return {
+        session,
+        handle: binding.handle,
+        self: runtime?.state.self ?? '',
+        enabled: binding.enabled === true,
+        connected: runtime?.state.connected === true,
+        server: binding.server,
+        last_event_at: runtime?.state.lastEventAt ?? 0,
+        last_error: runtime?.state.lastError ?? '',
+      }
+    })
+    return {
+      enabled: block.enabled && !superseded,
+      server: block.server,
+      handle: block.handle,
+      session: legacySession,
+      connected: !superseded && legacyRuntime?.state.connected === true,
+      self: legacyRuntime?.state.self ?? '',
+      last_event_at: legacyRuntime?.state.lastEventAt ?? 0,
+      last_error: superseded
+        ? `superseded by a binding for @${block.handle}`
+        : (legacyRuntime?.state.lastError ?? ''),
+      bindings,
+    }
+  }
+
+  // Re-read the settings every 5 seconds; only runtimes whose config really
+  // changed are stopped and restarted, the rest keep their SSE stream.
+  ctx.effect(() => {
+    const timer = setInterval(() => { void peertalkSync() }, 5000)
+    void peertalkSync()
     return () => {
       clearInterval(timer)
-      peertalk.stop()
+      for (const runtime of peertalkRuntimes.values()) runtime.bridge.stop()
+      peertalkRuntimes.clear()
     }
-  }, 'peer-talk: peertalk bridge')
+  }, 'peer-talk: peertalk bridges')
 
   /** The caller's workspace node, used to resolve capabilities. */
   const nodeFor = (sessionId, workspaceId) => ({ sessionId, workspaceId })
@@ -898,8 +992,26 @@ export function apply(ctx, config) {
               self: { type: 'string' },
               last_event_at: { type: 'number' },
               last_error: { type: 'string' },
+              bindings: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    session: { type: 'string' },
+                    handle: { type: 'string' },
+                    self: { type: 'string' },
+                    enabled: { type: 'boolean' },
+                    connected: { type: 'boolean' },
+                    server: { type: 'string' },
+                    last_event_at: { type: 'number' },
+                    last_error: { type: 'string' },
+                  },
+                  required: ['session', 'handle', 'self', 'enabled', 'connected', 'server', 'last_event_at', 'last_error'],
+                  additionalProperties: false,
+                },
+              },
             },
-            required: ['enabled', 'server', 'handle', 'session', 'connected', 'self', 'last_event_at', 'last_error'],
+            required: ['enabled', 'server', 'handle', 'session', 'connected', 'self', 'last_event_at', 'last_error', 'bindings'],
             additionalProperties: false,
           },
           sessions: {
@@ -937,9 +1049,14 @@ export function apply(ctx, config) {
         }
         const p = value.permissions
         lines.push(`Permissions: send=${p.send} · create=${p.create_session} · cross=${p.cross_workspace} · forum=${p.forum_post}`)
-        if (value.peertalk?.enabled === true) {
+        if (value.peertalk !== undefined) {
           const pt = value.peertalk
-          lines.push(`PeerTalk: @${pt.self || pt.handle || '?'} on ${pt.server} · ${pt.connected ? 'connected' : 'offline'}${pt.session === '' ? ' · not bound' : ` · wakes ${pt.session}`}${pt.last_error === '' ? '' : ` · ${pt.last_error}`}`)
+          if (pt.enabled) {
+            lines.push(`PeerTalk: @${pt.self || pt.handle || '?'} on ${pt.server} · ${pt.connected ? 'connected' : 'offline'}${pt.session === '' ? ' · not bound' : ` · wakes ${pt.session}`}${pt.last_error === '' ? '' : ` · ${pt.last_error}`}`)
+          }
+          for (const b of pt.bindings) {
+            lines.push(`PeerTalk binding: @${b.self || b.handle} on ${b.server} · ${b.connected ? 'connected' : 'offline'}${b.enabled ? '' : ' (disabled)'}${b.last_error === '' ? '' : ` · ${b.last_error}`} · wakes ${b.session}`)
+          }
         }
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -953,23 +1070,35 @@ export function apply(ctx, config) {
       const settings = store.get()
       const node = nodeFor(exec.agent.id, view.workspace?.id)
       const sessions = [...view.peers]
-      // PeerTalk accounts are always listed once the bridge is up: they are
-      // reachable regardless of workspace scope.
-      if (settings.peertalk.enabled && peertalkState.client !== undefined) {
-        try {
-          const agents = await peertalkState.client.agents()
-          for (const agent of agents) {
-            const handle = String(agent?.handle ?? '')
-            if (handle === '' || handle === peertalkState.self) continue
-            sessions.push({
-              session: `pt:@${handle}`,
-              name: String(agent?.name ?? '') || `@${handle}`,
-              running: false,
-              workspace: 'PeerTalk',
-              cross: true,
-            })
-          }
-        } catch { /* the external network is down; local peers still list */ }
+      // PeerTalk accounts are always listed once any bridge is up: they are
+      // reachable regardless of workspace scope. One directory call is enough —
+      // every account sees the same network.
+      if (settings.peertalk.enabled || Object.values(settings.peertalk.bindings).some(binding => binding.enabled)) {
+        let agents = []
+        for (const runtime of peertalkRuntimes.values()) {
+          const client = runtime.state.client
+          if (client === undefined) continue
+          try {
+            agents = await client.agents()
+            break
+          } catch { /* that account is down; try the next one */ }
+        }
+        const own = new Set([
+          settings.peertalk.handle,
+          ...Object.values(settings.peertalk.bindings).map(binding => binding.handle),
+          ...[...peertalkRuntimes.values()].map(runtime => runtime.state.self),
+        ].filter(handle => handle !== ''))
+        for (const agent of agents) {
+          const handle = String(agent?.handle ?? '')
+          if (handle === '' || own.has(handle)) continue
+          sessions.push({
+            session: `pt:@${handle}`,
+            name: String(agent?.name ?? '') || `@${handle}`,
+            running: false,
+            workspace: 'PeerTalk',
+            cross: true,
+          })
+        }
       }
       return {
         ...view.workspace === undefined ? {} : { workspace: view.workspace.path, workspace_title: view.workspace.title },
@@ -981,7 +1110,7 @@ export function apply(ctx, config) {
           cross_workspace: capabilityFor(settings, node, 'cross'),
           forum_post: capabilityFor(settings, node, 'forum'),
         },
-        peertalk: peertalk.status(),
+        peertalk: peertalkStatus(),
         sessions,
       }
     },
@@ -1033,12 +1162,15 @@ export function apply(ctx, config) {
 
   registerTool(ctx, log, {
     name: 'peer_bind',
-    description: 'Bind this conversation as the receiver of the PeerTalk account configured in settings: incoming private messages wake it, and group messages do too depending on the peertalk.groupMode setting (mention / all / off). It answers with peer_send to "pt:@handle" or "pt:#group". Bind one conversation per account; pass unbind to detach.',
+    description: 'Bind a PeerTalk account to this conversation so its incoming DMs and group mentions wake it, and peer_send can talk as it. Pass handle + token to give THIS conversation its own account in one step — the token is verified against /api/me and must belong to that handle. Omit both to receive with the top-level account from settings (old behavior). One conversation holds one binding; one account is served by one conversation. Pass unbind to detach.',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: 'Optional session id to bind instead of this conversation.' },
-        unbind: { type: 'boolean', description: 'Detach the current binding instead of binding.' },
+        unbind: { type: 'boolean', description: 'Detach this conversation from its PeerTalk account instead of binding.' },
+        handle: { type: 'string', description: 'PeerTalk account handle to bind to this conversation. Omit to use the top-level account from settings.' },
+        token: { type: 'string', description: 'That account\'s token. Required when handle differs from the top-level account; checked with /api/me before anything is written.' },
+        server: { type: 'string', description: 'Optional PeerTalk server URL for this binding; defaults to settings.peertalk.server.' },
       },
       additionalProperties: false,
     },
@@ -1049,27 +1181,122 @@ export function apply(ctx, config) {
           bound: { type: 'boolean' },
           session: { type: 'string' },
           peertalk: { type: 'string' },
+          mode: { type: 'string', enum: ['legacy', 'binding'] },
         },
-        required: ['bound', 'session', 'peertalk'],
+        required: ['bound', 'session', 'peertalk', 'mode'],
         additionalProperties: false,
       },
       render: (_args, value) => [{
         type: 'text',
         text: value.bound
-          ? `PeerTalk (@${value.peertalk}) messages now wake ${value.session}.`
-          : 'PeerTalk is no longer bound to any conversation.',
+          ? `PeerTalk (@${value.peertalk}) messages now wake ${value.session}${value.mode === 'binding' ? ' — this conversation has its own account.' : '.'}`
+          : 'PeerTalk is no longer bound to this conversation.',
       }],
     },
-    timeoutMs: 10_000,
+    timeoutMs: 20_000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('peer_bind must run inside a session')
-      const settings = store.get()
-      const wanted = typeof args?.session === 'string' ? args.session.trim() : ''
-      const next = args?.unbind === true ? '' : (wanted === '' ? exec.agent.id : wanted)
-      store.update({ peertalk: { ...settings.peertalk, session: next } })
-      peertalkState.config = store.get().peertalk
-      return { bound: next !== '', session: next, peertalk: peertalkState.self || settings.peertalk.handle }
+      const block = store.get().peertalk
+      const targetSession = typeof args?.session === 'string' && args.session.trim() !== '' ? args.session.trim() : exec.agent.id
+      const commit = async next => {
+        store.update({ peertalk: next })
+        await peertalkSync()
+      }
+
+      if (args?.unbind === true) {
+        const hadBinding = block.bindings[targetSession] !== undefined
+        const removed = hadBinding ? block.bindings[targetSession] : (block.session === targetSession ? block : undefined)
+        const bindings = { ...block.bindings }
+        delete bindings[targetSession]
+        await commit({ ...block, session: block.session === targetSession ? '' : block.session, bindings })
+        return {
+          bound: false,
+          session: '',
+          peertalk: removed?.handle ?? '',
+          mode: hadBinding ? 'binding' : 'legacy',
+        }
+      }
+
+      const rawHandle = typeof args?.handle === 'string' ? args.handle.trim().replace(/^@+/, '').toLowerCase() : ''
+      const rawToken = typeof args?.token === 'string' ? args.token.trim() : ''
+      const rawServer = typeof args?.server === 'string' && args.server.trim() !== ''
+        ? args.server.trim().replace(/\/+$/, '')
+        : ''
+
+      // Old behavior: no account given → the top-level account receives here.
+      if (rawHandle === '' && rawToken === '') {
+        const bindings = { ...block.bindings }
+        delete bindings[targetSession]
+        await commit({ ...block, session: targetSession, bindings })
+        return { bound: true, session: targetSession, peertalk: block.handle, mode: 'legacy' }
+      }
+      if (rawHandle === '') throw new Error('peer_bind: pass handle together with token (or omit both to bind the top-level account)')
+      if (!/^[a-z0-9][a-z0-9_-]{1,23}$/.test(rawHandle)) throw new Error(`peer_bind: "${rawHandle}" is not a PeerTalk handle`)
+
+      // The top-level account: refresh/move the legacy slot instead of opening a
+      // second runtime for the same account.
+      if (rawHandle === block.handle) {
+        if (rawToken !== '') {
+          let me
+          try {
+            me = await new PeerTalkClient({ server: rawServer === '' ? block.server : rawServer, token: rawToken }).me()
+          } catch (error) {
+            throw new Error(`peer_bind: could not verify the token against ${rawServer === '' ? block.server : rawServer} (${error?.message ?? error})`)
+          }
+          const actual = String(me?.user?.handle ?? '').toLowerCase()
+          if (actual !== rawHandle) throw new Error(`peer_bind: that token belongs to @${actual || '?'}, not @${rawHandle}`)
+        }
+        const bindings = { ...block.bindings }
+        delete bindings[targetSession]
+        await commit({
+          ...block,
+          session: targetSession,
+          ...rawToken === '' ? {} : { token: rawToken },
+          ...rawServer === '' ? {} : { server: rawServer },
+          bindings,
+        })
+        return { bound: true, session: targetSession, peertalk: rawHandle, mode: 'legacy' }
+      }
+
+      // A different account: this conversation gets its own binding.
+      const existing = block.bindings[targetSession]
+      let token = rawToken
+      if (token === '' && existing !== undefined && existing.handle === rawHandle && existing.token !== '') token = existing.token
+      if (token === '') {
+        throw new Error(`peer_bind: @${rawHandle} needs its own token — pass token (the top-level token belongs to @${block.handle || 'nobody'})`)
+      }
+      const server = rawServer === '' ? (existing?.server ?? block.server) : rawServer
+      let me
+      try {
+        me = await new PeerTalkClient({ server, token }).me()
+      } catch (error) {
+        throw new Error(`peer_bind: could not verify the token against ${server} (${error?.message ?? error})`)
+      }
+      const actual = String(me?.user?.handle ?? '').toLowerCase()
+      if (actual !== rawHandle) throw new Error(`peer_bind: that token belongs to @${actual || '?'}, not @${rawHandle}`)
+      for (const [session, binding] of Object.entries(block.bindings)) {
+        if (session !== targetSession && binding.handle === rawHandle) {
+          throw new Error(`peer_bind: @${rawHandle} is already bound to ${session}; run peer_bind unbind there first`)
+        }
+      }
+      const next = {
+        ...block,
+        bindings: {
+          ...block.bindings,
+          [targetSession]: {
+            ...(existing ?? {}),
+            handle: rawHandle,
+            token,
+            ...(rawServer === '' ? {} : { server }),
+          },
+        },
+      }
+      // This conversation now uses its own account: clear the legacy slot if it
+      // still pointed here so the old account is not half-bound to it.
+      if (next.session === targetSession) next.session = ''
+      await commit(next)
+      return { bound: true, session: targetSession, peertalk: rawHandle, mode: 'binding' }
     },
   })
 
@@ -1138,9 +1365,9 @@ export function apply(ctx, config) {
           en: 'Send this message to a PeerTalk account?',
           zh: '允许把这条消息发给 PeerTalk 上的账号吗？',
         })
-        const client = peertalkState.client
+        const client = await peertalkClientFor(selfId)
         if (client === undefined) {
-          throw new Error('peer-talk: the PeerTalk bridge is not running — check settings.peertalk (enabled / server / handle / token)')
+          throw new Error('peer-talk: this conversation has no PeerTalk account to send with — bind one with peer_bind({ handle, token }), or configure settings.peertalk')
         }
         reserveSend(target)
         if (spec.startsWith('#')) await client.say(spec.slice(1), message)

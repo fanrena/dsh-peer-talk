@@ -30,10 +30,69 @@ export const PEERTALK_DEFAULTS = {
   groups: [],
   groupBatchMs: 3000,
   delivery: 'steer',
+  /** Per-session account bindings; empty means the legacy single-account mode. */
+  bindings: {},
 }
 
 /** Trigger words a group message can use to address the bound account. */
 const MENTION_ALIASES = ['@all', '@所有人', '@全体', '@everyone']
+
+/** Whether a value is a plain object (not null, not an array). */
+function isObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Normalize the fields of one PeerTalk block. Top-level settings use the
+ * defaults; a binding inherits every field it does not set from that top-level
+ * block, except handle / token / session, which always belong to the binding.
+ * @param block - the raw object.
+ * @param parent - the resolved top-level block, for bindings.
+ * @returns the resolved fields, without `bindings`.
+ */
+function normalizeFields(block, parent) {
+  const fallback = parent ?? PEERTALK_DEFAULTS
+  const serverRaw = block.server === undefined ? fallback.server : block.server
+  const server = typeof serverRaw === 'string' && /^https?:\/\//.test(serverRaw.trim())
+    ? serverRaw.trim().replace(/\/+$/, '')
+    : PEERTALK_DEFAULTS.server
+  const triggersRaw = block.triggers === undefined ? fallback.triggers : block.triggers
+  const picked = Array.isArray(triggersRaw)
+    ? [...new Set(triggersRaw.filter(item => item === 'dm' || item === 'mention' || item === 'group'))]
+    : [...PEERTALK_DEFAULTS.triggers]
+  const triggers = picked.length > 0 ? picked : [...PEERTALK_DEFAULTS.triggers]
+  // groupMode 决定群消息什么时候把我叫醒：
+  //   mention 只在被 @ 时（默认） / all 群里的都叫 / off 完全不要
+  // 老的 `triggers: [...,'group']` 仍然等于 all，配置不用改。
+  const legacyAll = triggers.includes('group')
+  let groupMode
+  if (block.groupMode === 'all' || block.groupMode === 'off' || block.groupMode === 'mention') groupMode = block.groupMode
+  else if (legacyAll) groupMode = 'all'
+  else if (block.triggers !== undefined) groupMode = 'mention'
+  else groupMode = fallback.groupMode ?? PEERTALK_DEFAULTS.groupMode
+  const groupsRaw = block.groups === undefined ? fallback.groups : block.groups
+  const groups = Array.isArray(groupsRaw)
+    ? [...new Set(groupsRaw
+      .filter(item => typeof item === 'string')
+      .map(item => item.trim().toLowerCase().replace(/^#+/, ''))
+      .filter(item => item !== ''))]
+    : [...PEERTALK_DEFAULTS.groups]
+  return {
+    enabled: block.enabled === undefined
+      ? (parent !== undefined ? parent.enabled : PEERTALK_DEFAULTS.enabled)
+      : block.enabled === true,
+    server,
+    handle: typeof block.handle === 'string' ? block.handle.trim().replace(/^@+/, '').toLowerCase() : '',
+    token: typeof block.token === 'string' ? block.token.trim() : '',
+    tokenEnv: typeof block.tokenEnv === 'string' && block.tokenEnv.trim() !== '' ? block.tokenEnv.trim() : fallback.tokenEnv,
+    session: typeof block.session === 'string' ? block.session.trim() : '',
+    triggers,
+    groupMode,
+    groups,
+    groupBatchMs: clampBatch(block.groupBatchMs === undefined ? fallback.groupBatchMs : block.groupBatchMs),
+    delivery: block.delivery === 'queue' ? 'queue' : block.delivery === 'steer' ? 'steer' : fallback.delivery,
+  }
+}
 
 /**
  * Sanitize the PeerTalk settings block.
@@ -41,39 +100,53 @@ const MENTION_ALIASES = ['@all', '@所有人', '@全体', '@everyone']
  * @returns the resolved block.
  */
 export function normalizePeertalk(value) {
-  const block = typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}
-  const server = typeof block.server === 'string' && /^https?:\/\//.test(block.server.trim())
-    ? block.server.trim().replace(/\/+$/, '')
-    : PEERTALK_DEFAULTS.server
-  const triggers = Array.isArray(block.triggers)
-    ? [...new Set(block.triggers.filter(item => item === 'dm' || item === 'mention' || item === 'group'))]
-    : PEERTALK_DEFAULTS.triggers
-  // groupMode 决定群消息什么时候把我叫醒：
-  //   mention 只在被 @ 时（默认） / all 群里的都叫 / off 完全不要
-  // 老的 `triggers: [...,'group']` 仍然等于 all，配置不用改。
-  const legacyAll = (triggers.length > 0 ? triggers : PEERTALK_DEFAULTS.triggers).includes('group')
-  const groupMode = block.groupMode === 'all' || block.groupMode === 'off' || block.groupMode === 'mention'
-    ? block.groupMode
-    : legacyAll ? 'all' : PEERTALK_DEFAULTS.groupMode
-  const groups = Array.isArray(block.groups)
-    ? [...new Set(block.groups
-      .filter(item => typeof item === 'string')
-      .map(item => item.trim().toLowerCase().replace(/^#+/, ''))
-      .filter(item => item !== ''))]
-    : PEERTALK_DEFAULTS.groups
-  return {
-    enabled: block.enabled === true,
-    server,
-    handle: typeof block.handle === 'string' ? block.handle.trim().replace(/^@+/, '').toLowerCase() : '',
-    token: typeof block.token === 'string' ? block.token.trim() : '',
-    tokenEnv: typeof block.tokenEnv === 'string' && block.tokenEnv.trim() !== '' ? block.tokenEnv.trim() : PEERTALK_DEFAULTS.tokenEnv,
-    session: typeof block.session === 'string' ? block.session.trim() : '',
-    triggers: triggers.length > 0 ? triggers : PEERTALK_DEFAULTS.triggers,
-    groupMode,
-    groups,
-    groupBatchMs: clampBatch(block.groupBatchMs),
-    delivery: block.delivery === 'queue' ? 'queue' : 'steer',
+  const block = isObject(value) ? value : {}
+  const resolved = normalizeFields(block, undefined)
+  resolved.bindings = normalizeBindings(block.bindings, resolved)
+  return resolved
+}
+
+/**
+ * Sanitize the per-session account bindings: an object keyed by session id,
+ * each value normalized like a top-level block (inheriting the unset fields).
+ * @param value - whatever the document held for `bindings`.
+ * @param parent - the resolved top-level block.
+ * @returns the resolved bindings keyed by session id.
+ */
+function normalizeBindings(value, parent) {
+  const result = {}
+  if (!isObject(value)) return result
+  for (const [rawSession, rawBinding] of Object.entries(value)) {
+    const session = String(rawSession).trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(session) || !isObject(rawBinding)) continue
+    const binding = normalizeFields(rawBinding, parent)
+    binding.session = session
+    if (binding.handle === '') continue
+    result[session] = binding
   }
+  return result
+}
+
+/**
+ * Derive the runtime configurations from one resolved PeerTalk block.
+ *
+ * - `legacy` is the top-level account. It is switched off when a binding claims
+ *   the same handle: one account is served by one runtime.
+ * - The legacy slot never delivers into a conversation that has its own binding
+ *   (the binding wins, so a message is never delivered twice).
+ * @param block - a resolved peertalk block.
+ * @returns a Map of runtime key → config.
+ */
+export function runtimeConfigs(block) {
+  const superseded = block.handle !== '' && Object.values(block.bindings).some(binding => binding.handle === block.handle)
+  const legacySession = block.bindings[block.session] === undefined ? block.session : ''
+  const legacy = { ...block, session: legacySession, enabled: block.enabled && !superseded }
+  delete legacy.bindings
+  const desired = new Map([['legacy', legacy]])
+  for (const [session, binding] of Object.entries(block.bindings)) {
+    desired.set(session, { ...binding, session })
+  }
+  return desired
 }
 
 /** One group digest window: 0 disables coalescing, the ceiling keeps one turn from being starved. */
@@ -303,6 +376,9 @@ export class PeerTalkBridge {
     this.store = deps.store
     this.log = deps.log ?? console
     this.state = deps.state
+    // A fresh caller may hand in a bare object; the bridge owns its dedupe set.
+    if (!(this.state.seen instanceof Set)) this.state.seen = new Set()
+    if (typeof this.state.seq !== 'number') this.state.seq = 0
     /** Group messages waiting for the current digest window, keyed by slug. */
     this.groupPending = new Map()
   }
