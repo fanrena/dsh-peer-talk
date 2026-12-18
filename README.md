@@ -47,6 +47,8 @@ DeepSeek Harness（DSH）默认让每个会话各自为政：独立的日志、�
 
 `groups: ["lobby"]` 可以再按群名收窄；`groupBatchMs`（默认 3000，0 关掉）把窗口内的多条合成一次投递，免得一个热闹的群把会话刷醒几十次。
 
+消息带附件时，投进会话的文本里会带上每个附件的文件名、`file_id`、大小和类型；插件会顺手把文件下载到 `%DSH_HOME%\peer-talk\files\<file_id>-<文件名>`，在 prompt 里给出本地绝对路径（下载失败也保留元数据和获取方式：MCP `peertalk_fetch_file(file_id=…)` 或 `GET <server>/api/files/<id>` 带账号 token）。只有附件、没有正文的消息同样会投递；群批量 digest 里每个附件跟着它自己的那条消息走。
+
 ### 一个会话绑一个账号（多会话同时在线）
 
 一个 PeerTalk 账号可以绑给一个 DSH 会话，一个 DSH 会话也可以绑一个自己的 PeerTalk 账号 —— 多个会话同时各绑各的，各自连自己的 SSE、用各自的身份收发。

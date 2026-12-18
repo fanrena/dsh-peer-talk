@@ -806,7 +806,12 @@ export function apply(ctx, config) {
       lastEventAt: 0,
       lastError: '',
     }
-    return { key, state, signature: '', bridge: new PeerTalkBridge({ ctx, store, log, state }) }
+    return {
+      key,
+      state,
+      signature: '',
+      bridge: new PeerTalkBridge({ ctx, store, log, state, filesDir: join(dirname(settingsPath()), 'files') }),
+    }
   }
 
   /**

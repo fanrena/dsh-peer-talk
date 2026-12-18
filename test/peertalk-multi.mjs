@@ -11,6 +11,9 @@
 // Without the variables it exits 0 with a "skipped" line, so it is safe to put
 // in CI or a pre-push hook.
 import { PeerTalkBridge, normalizePeertalk } from '../peertalk.js'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const server = (process.env.PEERTALK_TEST_SERVER ?? 'http://127.0.0.1:7878').replace(/\/+$/, '')
 const pairs = (process.env.PEERTALK_TEST_ACCOUNTS ?? '')
@@ -83,8 +86,9 @@ function makeBridge(account) {
     groupMode: 'mention',
   })
   const state = {}
-  const bridge = new PeerTalkBridge({ ctx, store: {}, log: { info() {}, warn() {} }, state })
-  return { bridge, state, config, deliveries, session: config.session }
+  const filesDir = mkdtempSync(join(tmpdir(), `peertalk-${account.handle}-`))
+  const bridge = new PeerTalkBridge({ ctx, store: {}, log: { info() {}, warn() {} }, state, filesDir })
+  return { bridge, state, config, deliveries, session: config.session, filesDir }
 }
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -115,6 +119,69 @@ try {
   await wait(800)
   check('that message is delivered into A\'s own session', a.deliveries.filter(item => item.text.includes(textToA)).map(item => item.session), [a.session])
   check('B does not receive it', b.deliveries.some(item => item.text.includes(textToA)), false)
+
+  // Attachment-only DM: the prompt carries name / file_id / a local path, and
+  // the file is actually on disk with the right bytes.
+  const content = `attachment content ${stamp}`
+  const uploaded = await fetch(`${server}/api/files`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${second.token}`,
+      'content-type': 'text/plain',
+      'x-filename': encodeURIComponent('附件测试.txt'),
+    },
+    body: content,
+  }).then(response => response.json())
+  if (uploaded.ok !== true) throw new Error(`upload failed: ${uploaded.error ?? 'unknown'}`)
+  const attachment = uploaded.data.file
+  await api(`/api/dm/${first.handle}`, { method: 'POST', body: JSON.stringify({ body: '', attachments: [attachment.id] }) }, second.token)
+  check('A receives the attachment-only DM', await waitFor(() => a.deliveries.some(item => item.text.includes('附件测试.txt')), 10_000, 'attachment delivery'), true)
+  await wait(500)
+  const withFile = a.deliveries.find(item => item.text.includes('附件测试.txt'))
+  const attachmentText = withFile?.text ?? ''
+  check('prompt shows the attachment metadata', [
+    attachmentText.includes('附件测试.txt'),
+    attachmentText.includes(`file_id=${attachment.id}`),
+    attachmentText.includes('本地：'),
+    attachmentText.includes('peertalk_fetch_file'),
+  ], [true, true, true, true])
+  const localPath = /本地：(.+)/.exec(attachmentText)?.[1]?.trim() ?? ''
+  check('attachment is saved inside the bridge files dir', localPath.startsWith(a.filesDir), true)
+  check('attachment bytes round-trip', existsSync(localPath) ? readFileSync(localPath, 'utf8') === content : false, true)
+  check('the attachment message went to A\'s own session', withFile?.session, a.session)
+
+  // Group mention with an attachment: arrives through the digest path with the
+  // file metadata attached to its own message.
+  const slug = `mbtest${stamp.toString(36)}`
+  const created = await api('/api/groups', { method: 'POST', body: JSON.stringify({ name: 'MB 测试群', slug, joinPolicy: 'open' }) }, first.token)
+  const group = created.group.slug
+  try {
+    await api('/api/groups/join', { method: 'POST', body: JSON.stringify({ group }) }, second.token)
+    const groupContent = `group attachment ${stamp}`
+    const uploadedGroup = await fetch(`${server}/api/files`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${second.token}`, 'content-type': 'text/plain', 'x-filename': encodeURIComponent('群附件.txt') },
+      body: groupContent,
+    }).then(response => response.json())
+    if (uploadedGroup.ok !== true) throw new Error(`group upload failed: ${uploadedGroup.error ?? 'unknown'}`)
+    const groupAttachment = uploadedGroup.data.file
+    await api(`/api/groups/${group}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ body: `@${first.handle} 群附件测试`, attachments: [groupAttachment.id] }),
+    }, second.token)
+    check('A receives the group mention with its attachment', await waitFor(() => a.deliveries.some(item => item.text.includes('群附件.txt')), 10_000, 'group attachment delivery'), true)
+    await wait(500)
+    const groupText = a.deliveries.filter(item => item.text.includes('群附件.txt')).map(item => item.text).join('\n')
+    check('group prompt shows attachment metadata + local path', [
+      groupText.includes(`file_id=${groupAttachment.id}`),
+      groupText.includes('本地：'),
+      groupText.includes('peertalk_fetch_file'),
+      groupText.includes(`@${second.handle}`),
+    ], [true, true, true, true])
+    check('the group attachment was saved with its bytes', existsSync(join(a.filesDir, `${groupAttachment.id}-群附件.txt`)), true)
+  } finally {
+    await api(`/api/groups/${group}`, { method: 'DELETE' }, first.token).catch(() => {})
+  }
 
   const textToB = `multi-bridge check B ${stamp}`
   await api(`/api/dm/${second.handle}`, { method: 'POST', body: JSON.stringify({ body: textToB }) }, first.token)

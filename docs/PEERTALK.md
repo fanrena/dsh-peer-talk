@@ -106,6 +106,25 @@ node test/peertalk-multi.mjs
 
 实测：两个 bridge 同时 connected，`@dsh ↔ @另一个` 互发 DM，各进各的 session，互不串台。
 
+## 附件
+
+PeerTalk 的私聊/群消息可以带 `attachments`（`{ id, name, size, mime, … }`）。桥接在投递给 DSH 会话的
+prompt 里带上每个附件的文件名、`file_id`、大小、类型，并顺手把文件下载到本机：
+
+```
+附件（1）：
+- 论文.pdf（file_id=3，1.2 MB，application/pdf）
+  本地：C:\Users\…\.dsh\peer-talk\files\3-论文.pdf
+  获取：MCP peertalk_fetch_file(file_id=3) 或 GET http://127.0.0.1:7878/api/files/3（带该账号 Bearer token）
+```
+
+- 本地目录：`<DSH_HOME>/peer-talk/files/<file_id>-<安全文件名>`，按 id 缓存（已存在就不再下载）；
+  下载用当前账号的 token 调 `GET /api/files/<id>`，失败只丢本地路径，元数据仍在。
+- 附件大小上限 100 MB；单次下载超时 20s。
+- 只有附件、没有正文的消息（`body` 为空）照常投递，正文位写"（没有文字，只有附件）"。
+- 群批量 digest 里每个 entry 的附件跟着自己的消息走。
+- `groupDecision` 的"要不要叫醒"也认附件：`all` 模式下附件-only 也投；`mention` 模式仍需被 @。
+
 ## 验证（本机 demo）
 
 ```bash

@@ -16,6 +16,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+/** Attachments bigger than this are left for the agent to fetch by hand. */
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+/** One attachment download may take this long before the prompt goes out without it. */
+const ATTACHMENT_TIMEOUT_MS = 20_000
 
 /** Settings defaults for the PeerTalk block. */
 export const PEERTALK_DEFAULTS = {
@@ -294,28 +301,95 @@ function mentionsMe(body, names) {
 }
 
 /**
+ * Normalize one attachment list; anything malformed is dropped.
+ * @param attachments - the message's attachments field.
+ * @returns the usable entries.
+ */
+function attachmentList(attachments) {
+  return Array.isArray(attachments)
+    ? attachments.filter(item => item !== undefined && item !== null && typeof item === 'object')
+    : []
+}
+
+/** A filename safe to use as one path segment on Windows and POSIX. */
+function safeFileName(name, id) {
+  const cleaned = String(name ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .trim()
+    .slice(0, 80)
+  return cleaned === '' ? `file-${id}` : cleaned
+}
+
+/** 1234567 → "1.2 MB". */
+function formatBytes(size) {
+  const n = Number(size)
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+/**
+ * The attachment section of a delivered prompt: enough for the agent to know
+ * what arrived, where the bridge saved it, and how to fetch it again. Text only
+ * — the download itself happens in the bridge and is passed in as `local`.
+ * @param attachments - `{ id, name, size, mime }` list.
+ * @param local - file_id → local absolute path, for what the bridge downloaded.
+ * @param server - PeerTalk base URL, used in the "fetch it yourself" hint.
+ * @returns the lines, or an empty array when there are no attachments.
+ */
+export function attachmentLines(attachments, local = {}, server = '') {
+  const list = attachmentList(attachments)
+  if (list.length === 0) return []
+  const lines = [`附件（${list.length}）：`]
+  for (const item of list) {
+    const id = Number(item?.id)
+    const name = String(item?.name ?? `file-${id}`)
+    const meta = [
+      Number.isFinite(id) && id > 0 ? `file_id=${id}` : '',
+      formatBytes(item?.size),
+      String(item?.mime ?? ''),
+    ].filter(part => part !== '').join('，')
+    lines.push(`- ${name}${meta === '' ? '' : `（${meta}）`}`)
+    const path = Number.isFinite(id) ? local?.[id] ?? local?.[String(id)] : undefined
+    if (typeof path === 'string' && path !== '') lines.push(`  本地：${path}`)
+    if (Number.isFinite(id) && id > 0) {
+      const url = server === '' ? `/api/files/${id}` : `${server}/api/files/${id}`
+      lines.push(`  获取：MCP peertalk_fetch_file(file_id=${id}) 或 GET ${url}（带该账号 Bearer token）`)
+    }
+  }
+  return lines
+}
+
+/**
  * The text delivered into the bound conversation. It carries the reply recipe,
  * because the receiving agent has no other way to learn the PeerTalk identity.
  * @param kind - `dm` or `group`.
  * @param from - sender handle.
- * @param body - message body.
+ * @param body - message body (may be empty when the message is attachment-only).
  * @param group - group slug, for group messages.
  * @param mentioned - whether the message addressed this account (group only).
+ * @param attachments - attached files.
+ * @param local - file_id → local path for what the bridge downloaded.
+ * @param server - PeerTalk base URL for the fetch hint.
  * @returns the delivered text.
  */
-export function inboundText(kind, from, body, group, mentioned = true) {
+export function inboundText(kind, from, body, group, mentioned = true, attachments = [], local = {}, server = '') {
   const reply = kind === 'group'
     ? `peer_send target "pt:#${group}"`
     : `peer_send target "pt:@${from}"`
   const header = kind === 'group'
     ? (mentioned ? `[PeerTalk · #${group}] @${from} 在群里提到你：` : `[PeerTalk · #${group}] @${from} 在群里说：`)
     : `[PeerTalk] @${from} 私聊你：`
-  return [
-    header,
-    String(body ?? '').trim(),
-    '',
-    `（回复用 ${reply}；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）`,
-  ].join('\n')
+  const lines = [header]
+  const text = String(body ?? '').trim()
+  const files = attachmentList(attachments)
+  if (text !== '') lines.push(text)
+  else if (files.length > 0) lines.push('（没有文字，只有附件）')
+  const filesText = attachmentLines(files, local, server)
+  if (filesText.length > 0) lines.push('', ...filesText)
+  lines.push('', `（回复用 ${reply}；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）`)
+  return lines.join('\n')
 }
 
 /**
@@ -323,7 +397,7 @@ export function inboundText(kind, from, body, group, mentioned = true) {
  * wake the conversation once per line, so several messages inside one window
  * arrive together and cost one turn.
  * @param group - group slug.
- * @param entries - `{ from, body, mentioned }` in arrival order.
+ * @param entries - `{ from, body, mentioned, attachments, local, server }` in arrival order.
  * @returns the delivered text.
  */
 export function groupDigestText(group, entries) {
@@ -334,7 +408,13 @@ export function groupDigestText(group, entries) {
   const header = mentioned
     ? `[PeerTalk · #${group}] 群里 ${who.map(name => `@${name}`).join('、')} 说话（其中提到你）：`
     : `[PeerTalk · #${group}] 群里 ${who.map(name => `@${name}`).join('、')} 说话：`
-  const lines = list.map(item => `@${item.from}：${String(item.body ?? '').trim()}`)
+  const lines = []
+  for (const item of list) {
+    const text = String(item.body ?? '').trim()
+    const files = attachmentList(item.attachments)
+    lines.push(`@${item.from}：${text !== '' ? text : (files.length > 0 ? '（只有附件）' : '')}`)
+    for (const line of attachmentLines(files, item.local, item.server ?? '')) lines.push(`  ${line}`)
+  }
   return [
     header,
     ...lines,
@@ -347,7 +427,7 @@ export function groupDigestText(group, entries) {
  * Whether one group message should wake the conversation, and whether it
  * addressed us. Pure so the policy is testable without a live stream.
  * @param config - resolved PeerTalk block.
- * @param message - `{ slug, body, senderId }`.
+ * @param message - `{ slug, body, senderId, attachments }`.
  * @param selfId - this account's PeerTalk user id.
  * @param selfName - this account's display name (the UI's @ picker writes it).
  * @returns `{ wanted, mentioned }`.
@@ -355,12 +435,13 @@ export function groupDigestText(group, entries) {
 export function groupDecision(config, message, selfId, selfName = '') {
   const slug = String(message?.slug ?? 'lobby')
   const body = String(message?.body ?? '')
+  const files = attachmentList(message?.attachments)
   const mentioned = mentionsMe(body, [config.handle, selfName])
   if (config.groupMode === 'off') return { wanted: false, mentioned }
   if (Number(message?.senderId) === Number(selfId)) return { wanted: false, mentioned }
   if (config.groups.length > 0 && !config.groups.includes(slug.toLowerCase())) return { wanted: false, mentioned }
   if (config.groupMode === 'mention' && !mentioned) return { wanted: false, mentioned }
-  return { wanted: body.trim() !== '', mentioned }
+  return { wanted: body.trim() !== '' || files.length > 0, mentioned }
 }
 
 /**
@@ -376,6 +457,8 @@ export class PeerTalkBridge {
     this.store = deps.store
     this.log = deps.log ?? console
     this.state = deps.state
+    /** Where incoming attachments are saved; empty disables local saving. */
+    this.filesDir = typeof deps.filesDir === 'string' ? deps.filesDir : ''
     // A fresh caller may hand in a bare object; the bridge owns its dedupe set.
     if (!(this.state.seen instanceof Set)) this.state.seen = new Set()
     if (typeof this.state.seq !== 'number') this.state.seq = 0
@@ -423,6 +506,7 @@ export class PeerTalkBridge {
     const client = new PeerTalkClient({ server: config.server, token })
     this.state.client = client
     this.state.config = config
+    this.state.token = token
     this.state.self = config.handle
     this.state.selfId = 0
     this.state.selfName = ''
@@ -523,9 +607,12 @@ export class PeerTalkBridge {
     if (message === undefined || Number(message.senderId) === this.state.selfId) return
     const from = String(data.from?.handle ?? message.sender?.handle ?? 'unknown')
     const body = String(message.body ?? data.text ?? '')
-    if (body.trim() === '') return
+    const attachments = attachmentList(message.attachments ?? data.attachments)
+    // An attachment-only message is still a message.
+    if (body.trim() === '' && attachments.length === 0) return
     if (!this.#firstSeen('dm', message.id)) return
-    await this.#deliver(config, inboundText('dm', from, body))
+    const local = await this.#downloadAttachments(config, attachments)
+    await this.#deliver(config, inboundText('dm', from, body, undefined, true, attachments, local, config.server))
   }
 
   /** Deliver one group message when the configured policy lets it through. */
@@ -534,9 +621,10 @@ export class PeerTalkBridge {
     const message = data.message ?? data
     if (message === undefined) return
     const slug = String(data.group?.slug ?? 'lobby')
+    const attachments = attachmentList(message.attachments ?? data.attachments)
     const { wanted, mentioned } = groupDecision(
       config,
-      { slug, body: message.body, senderId: message.senderId },
+      { slug, body: message.body, senderId: message.senderId, attachments },
       this.state.selfId,
       this.state.selfName,
     )
@@ -546,10 +634,11 @@ export class PeerTalkBridge {
     const body = String(message.body ?? '')
     const from = String(message.sender?.handle ?? data.from?.handle ?? 'unknown')
     if (config.groupBatchMs > 0) {
-      this.#queueGroup(config, slug, { from, body, mentioned })
+      this.#queueGroup(config, slug, { from, body, mentioned, attachments })
       return
     }
-    await this.#deliver(config, inboundText('group', from, body, slug, mentioned))
+    const local = await this.#downloadAttachments(config, attachments)
+    await this.#deliver(config, inboundText('group', from, body, slug, mentioned, attachments, local, config.server))
   }
 
   /** Hold a burst of group messages for one window, then deliver them together. */
@@ -562,12 +651,54 @@ export class PeerTalkBridge {
     const bucket = { entries: [entry], timer: undefined }
     bucket.timer = setTimeout(() => {
       this.groupPending.delete(slug)
-      const text = groupDigestText(slug, bucket.entries)
-      if (text === '') return
-      this.#deliver(config, text).catch(error => this.#warn(error))
+      // Download after the window closes so one burst costs one round of I/O.
+      const run = async () => {
+        for (const item of bucket.entries) {
+          item.local = await this.#downloadAttachments(config, attachmentList(item.attachments))
+          item.server = config.server
+        }
+        const text = groupDigestText(slug, bucket.entries)
+        if (text === '') return
+        await this.#deliver(config, text)
+      }
+      run().catch(error => this.#warn(error))
     }, config.groupBatchMs)
     bucket.timer.unref?.()
     this.groupPending.set(slug, bucket)
+  }
+
+  /**
+   * Download one message's attachments into the plugin's files dir. Failures
+   * only cost the local path — the prompt still carries the file metadata.
+   * @returns file_id → absolute path for what is on disk.
+   */
+  async #downloadAttachments(config, attachments) {
+    const result = {}
+    const list = attachmentList(attachments)
+    const token = typeof this.state.token === 'string' ? this.state.token : ''
+    if (list.length === 0 || this.filesDir === '' || token === '') return result
+    for (const attachment of list) {
+      const id = Number(attachment?.id)
+      if (!Number.isFinite(id) || id <= 0) continue
+      const size = Number(attachment?.size)
+      if (Number.isFinite(size) && size > MAX_ATTACHMENT_BYTES) continue
+      const target = join(this.filesDir, `${id}-${safeFileName(attachment?.name, id)}`)
+      try {
+        if (!existsSync(target)) {
+          const response = await fetch(`${config.server}/api/files/${id}`, {
+            headers: { authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(ATTACHMENT_TIMEOUT_MS),
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          mkdirSync(this.filesDir, { recursive: true })
+          writeFileSync(target, Buffer.from(await response.arrayBuffer()))
+        }
+        result[id] = target
+      } catch (error) {
+        this.log.warn?.(`peer-talk: 附件 #${id} 下载失败（${error?.message ?? error}）`)
+      }
+    }
+    return result
   }
 
   /** True the first time one message id is seen; false for replayed duplicates. */

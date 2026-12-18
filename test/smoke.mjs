@@ -16,7 +16,7 @@ import {
   CAPABILITIES,
   MODES,
 } from '../index.js'
-import { inboundText, groupDigestText, groupDecision, normalizePeertalk, runtimeConfigs } from '../peertalk.js'
+import { attachmentLines, inboundText, groupDigestText, groupDecision, normalizePeertalk, runtimeConfigs } from '../peertalk.js'
 
 let failures = 0
 function check(name, actual, expected) {
@@ -100,6 +100,49 @@ check('group: own messages never come back', groupDecision(allGroups, { slug: 'l
 check('group: allowlist filters other groups', groupDecision(onlyLobby, { slug: 'tech', body: 'hi', senderId: 3 }, 7).wanted, false)
 check('group: allowlist keeps lobby', groupDecision(onlyLobby, { slug: 'lobby', body: 'hi', senderId: 3 }, 7).wanted, true)
 check('group: off drops everything', groupDecision(muted, { slug: 'lobby', body: '@dsh 在吗', senderId: 3 }, 7).wanted, false)
+
+// --- attachments -------------------------------------------------------------
+const pdf = { id: 3, name: '论文.pdf', size: 1234567, mime: 'application/pdf' }
+const dmWithFile = inboundText('dm', 'human', '看看这个', undefined, true, [pdf], { 3: 'D:/pt/files/3-论文.pdf' }, 'http://127.0.0.1:7878')
+check('attachment: name, id, size and type are shown', [
+  dmWithFile.includes('论文.pdf'),
+  dmWithFile.includes('file_id=3'),
+  dmWithFile.includes('1.2 MB'),
+  dmWithFile.includes('application/pdf'),
+], [true, true, true, true])
+check('attachment: local path is shown', dmWithFile.includes('本地：D:/pt/files/3-论文.pdf'), true)
+check('attachment: fetch recipe is shown', [
+  dmWithFile.includes('peertalk_fetch_file(file_id=3)'),
+  dmWithFile.includes('http://127.0.0.1:7878/api/files/3'),
+], [true, true])
+const onlyFile = inboundText('dm', 'human', '', undefined, true, [pdf])
+check('attachment: an attachment-only message still produces text', [
+  onlyFile.includes('只有附件'),
+  onlyFile.includes('论文.pdf'),
+  onlyFile.includes('file_id=3'),
+], [true, true, true])
+check('attachment: no attachments keeps the old text', inboundText('dm', 'human', 'hi', undefined, true),
+  '[PeerTalk] @human 私聊你：\nhi\n\n（回复用 peer_send target "pt:@human"；不想接话就忽略本轮。PeerTalk 是外部网络，回复同样受 send 开关约束。）')
+check('attachment: lines helper is empty without files', attachmentLines([]), [])
+check('attachment: attachment-only message passes in all mode',
+  groupDecision(allGroups, { slug: 'lobby', body: '', attachments: [pdf], senderId: 3 }, 7).wanted, true)
+check('attachment: attachment-only plain line is not a mention',
+  groupDecision(mentionOnly, { slug: 'lobby', body: '', attachments: [pdf], senderId: 3 }, 7).wanted, false)
+check('attachment: @ plus attachment is a mention',
+  groupDecision(mentionOnly, { slug: 'lobby', body: '@dsh', attachments: [pdf], senderId: 3 }, 7).wanted, true)
+const digestFiles = groupDigestText('lobby', [
+  { from: 'bob', body: '第一条', mentioned: false },
+  { from: 'eve', body: '', mentioned: true, attachments: [pdf], local: { 3: 'D:/pt/files/3-论文.pdf' }, server: 'http://127.0.0.1:7878' },
+])
+check('attachment: digest keeps files with their own message', [
+  digestFiles.includes('@eve：（只有附件）'),
+  digestFiles.includes('论文.pdf'),
+  digestFiles.includes('file_id=3'),
+  digestFiles.includes('本地：D:/pt/files/3-论文.pdf'),
+  digestFiles.includes('@bob：第一条'),
+], [true, true, true, true, true])
+check('attachment: digest without files is unchanged',
+  groupDigestText('lobby', [{ from: 'bob', body: 'hi', mentioned: false }]).includes('附件'), false)
 
 // --- multi-account bindings -------------------------------------------------
 check('peertalk: no bindings means the legacy mode', resolveSettings({}).peertalk.bindings, {})
